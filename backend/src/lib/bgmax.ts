@@ -136,7 +136,16 @@ const SUPPORTED_VERSION = '01'
  */
 export const MAX_LINES = 200_000
 
+/**
+ * MAX_LINES full records with CRLF (80 + 2 bytes each): ~16 MB. Checked
+ * before anything reads the content, so the library is safe even if a
+ * caller forgets its own upload limit — the UTF-8 check alone decodes the
+ * whole buffer.
+ */
+export const MAX_BYTES = MAX_LINES * (LINE_LENGTH + 2)
+
 export type BgmaxErrorCode =
+  | 'FILE_TOO_LARGE'
   | 'ENCODING'
   | 'EMPTY_FILE'
   | 'TOO_MANY_LINES'
@@ -156,9 +165,11 @@ export type BgmaxErrorCode =
 /**
  * Not fatal. SUSPICIOUS_DATE: a deposit dated after the file was written —
  * impossible in the official examples, but unverified against production
- * files, so it is reported rather than refused.
+ * files, so it is reported rather than refused. UNREADABLE_ACCOUNT: the
+ * deposit's bank account is not 35 zero-filled digits; nothing downstream
+ * uses it, so it must not block a whole bank file.
  */
-export type BgmaxWarningCode = 'UNKNOWN_RECORD' | 'BLANK_LINE' | 'SUSPICIOUS_DATE'
+export type BgmaxWarningCode = 'UNKNOWN_RECORD' | 'BLANK_LINE' | 'SUSPICIOUS_DATE' | 'UNREADABLE_ACCOUNT'
 
 export type BgmaxIssue<Code extends string = BgmaxErrorCode | BgmaxWarningCode> = {
   code: Code
@@ -231,8 +242,10 @@ export type BgmaxDeposit = {
   receivingBankgiro: string
   receivingPlusgiro: string | null
   currency: 'SEK'
-  clearingNumber: string
-  accountNumber: string
+  /** Null when the account field could not be read (an UNREADABLE_ACCOUNT warning). Informational only. */
+  clearingNumber: string | null
+  /** Without leading zeros; null when unreadable or all zeros. Informational only. */
+  accountNumber: string | null
   /** 'YYYY-MM-DD'. */
   paymentDate: string
   /** Unique per receiving bankgiro and year (the manual). */
@@ -267,6 +280,11 @@ export function parseBgmax(bytes: Uint8Array): BgmaxResult {
   const issues = new Issues()
 
   // ── Pass 1: bytes ──────────────────────────────────────────────────────
+  // Size first: every later step reads the whole buffer at least once.
+  if (bytes.byteLength > MAX_BYTES) {
+    issues.error('FILE_TOO_LARGE', null, `Filen är större än ${MAX_BYTES.toLocaleString('sv-SE')} byte.`)
+    return issues.failure()
+  }
   const encoding = encodingProblem(bytes)
   if (encoding) {
     issues.error('ENCODING', null, encoding)
@@ -537,8 +555,14 @@ function parseRecords(lines: string[], issues: Issues): Parsed | null {
         if (section.recordsSeen === 0) {
           issues.error('STRUCTURE', lineNumber, 'Avsnittet innehåller ingen betalning; ett avsnitt måste ha minst en.')
         }
-        const account = field(line, 3, 37)
-        if (!/^\d{35}$/.test(account)) read.invalid('Mottagarbankkontonummer', 'ska vara 35 siffror')
+        const account = readBankAccount(field(line, 3, 37))
+        if (!account.complete) {
+          issues.warn(
+            'UNREADABLE_ACCOUNT',
+            lineNumber,
+            'Mottagarens bankkontonummer är inte 35 nollutfyllda siffror och kunde inte läsas helt. Det används inte vid avstämningen.'
+          )
+        }
         const currency = field(line, 69, 71)
         if (currency !== 'SEK') {
           issues.error('CURRENCY', lineNumber, `Insättningens valuta är "${blankTrim(currency)}"; Bankgiro Inbetalningar redovisar bara SEK.`)
@@ -557,8 +581,8 @@ function parseRecords(lines: string[], issues: Issues): Parsed | null {
           receivingBankgiro: section.receivingBankgiro,
           receivingPlusgiro: section.receivingPlusgiro,
           currency: 'SEK',
-          clearingNumber: field(line, 22, 25),
-          accountNumber: field(line, 26, 37).replace(/^0+/, ''),
+          clearingNumber: account.clearingNumber,
+          accountNumber: account.accountNumber,
           paymentDate,
           serial: read.count(field(line, 46, 50), 'Insättningslöpnummer'),
           amountOre: read.amount(field(line, 51, 68), 'Insättningsbelopp'),
@@ -693,6 +717,27 @@ function crossCheck(parsed: Parsed, issues: Issues): void {
  */
 function field(line: string, from: number, to: number): string {
   return line.slice(from - 1, to).padEnd(to - from + 1, ' ')
+}
+
+/**
+ * TK15 columns 3–37: 35 zero-filled digits, of which 22–25 are the clearing
+ * number and 26–37 the account (the manual). Read leniently, like the other
+ * identifiers — it is informational, and a blank-filled account in a real
+ * file must not block the whole import — but a part is only returned when
+ * it is digits where the manual says digits; nothing is guessed from a
+ * shifted field.
+ */
+function readBankAccount(raw: string): { complete: boolean; clearingNumber: string | null; accountNumber: string | null } {
+  // `raw` is columns 3–37, so column c is raw[c - 3].
+  const clearing = raw.slice(19, 23)
+  const account = blankTrim(raw.slice(23, 35))
+  const clearingNumber = /^\d{4}$/.test(clearing) ? clearing : null
+  const accountDigits = /^\d+$/.test(account) ? account.replace(/^0+/, '') : ''
+  return {
+    complete: /^\d{35}$/.test(raw),
+    clearingNumber,
+    accountNumber: accountDigits === '' ? null : accountDigits
+  }
 }
 
 /** Line count from the raw bytes: CRLF, LF and CR each end one line. */

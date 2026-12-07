@@ -10,6 +10,7 @@ import {
   parseBgmaxOrThrow,
   MAX_ISSUES,
   MAX_LINES,
+  MAX_BYTES,
   type BgmaxErrorCode,
   type BgmaxFile,
   type BgmaxIssue
@@ -54,6 +55,200 @@ function expandTabs(bytes: Uint8Array): Uint8Array {
 const SMALL: BuildFile = {
   deposits: [{ entries: [{ amountOre: 125000, reference: '2026000709', payer: { name: 'Kalles Plåt AB' } }] }]
 }
+
+// ─── Hand-built from the manual's tables ──────────────────────────────────
+
+describe('🔑 one file typed column by column from the manual (tables 2–17)', () => {
+  // The builder and the parser share one reading of the manual, so a
+  // misread column would pass every builder test. This file is typed by
+  // hand from the manual's tables instead, with a DIFFERENT non-zero value in
+  // every field: a field read from the wrong columns picks up a neighbour's
+  // value and fails here.
+  //
+  // `rec` only joins the pieces and checks the line ends at the column the
+  // manual says — so a miscounted piece fails loudly, not silently.
+  const rec = (endColumn: number, ...pieces: string[]): string => {
+    const line = pieces.join('')
+    if (line.length !== endColumn) throw new Error(`"${line.slice(0, 2)}" record is ${line.length} characters, expected ${endColumn}`)
+    return line
+  }
+
+  const LINES = [
+    // TK01: 3–22 layout, 23–24 version, 25–44 timestamp, 45 test marker
+    rec(45, '01', 'BGMAX               ', '01', '20261207093015123456', 'T'),
+    // TK05: 3–12 receiving bankgiro, 13–22 plusgiro, 23–25 currency
+    rec(25, '05', '0055512346', '0004711118', 'SEK'),
+    // TK20: 3–12 sender, 13–37 reference (code 2: right-aligned), 38–55 amount,
+    // 56 reference code, 57 channel, 58–69 BGC serial, 70 image marker
+    rec(70, '20', '0009876543', '               2026000709', '000000000001234567', '2', '3', '000123456789', '1'),
+    rec(70, '22', '0009876543', '               2026000808', '000000000000600000', '2', '3', '000123456789', '1'),
+    rec(70, '22', '0009876543', '               2026000907', '000000000000734567', '2', '3', '000123456789', '1'),
+    rec(70, '23', '0009876543', 'KREDIT 4                 ', '000000000000100000', '4', '3', '000123456789', '1'),
+    // TK25: 3–52 information text
+    rec(52, '25', 'Faktura 2026-0008 och 2026-0009'.padEnd(50, ' ')),
+    // TK26: 3–37 name, 38–72 extra name
+    rec(72, '26', 'Kalles Plåt AB'.padEnd(35, ' '), 'Avdelning Norr'.padEnd(35, ' ')),
+    // TK27: 3–37 address, 38–46 postal code
+    rec(46, '27', 'Storgatan 2'.padEnd(35, ' '), '123 45   '),
+    // TK28: 3–37 city, 38–72 country, 73–74 country code
+    rec(74, '28', 'Storåker'.padEnd(35, ' '), 'Norge'.padEnd(35, ' '), 'NO'),
+    // TK29: 3–14 organisation number
+    rec(14, '29', '005567037485'),
+    // TK21: as TK20, plus 71 deduction code
+    rec(71, '21', '0009876543', 'KREDITFAKTURA 3          ', '000000000000034567', '5', '3', '000123456790', '1', '2'),
+    // TK15: 3–21 zero fill, 22–25 clearing, 26–37 account, 38–45 date,
+    // 46–50 deposit serial, 51–68 amount, 69–71 currency, 72–79 count, 80 type
+    rec(80, '15', '0000000000000000000', '8327', '000045678901', '20261206', '12345', '000000000001200000', 'SEK', '00000002', 'K'),
+    rec(25, '05', '0055512346', '          ', 'SEK'),
+    rec(70, '20', '0001112223', '               2026000123', '000000000000050000', '2', '1', '000123456791', '0'),
+    rec(70, '20', '0003334445', '               2026000124', '000000000000070000', '2', '1', '000123456792', '0'),
+    rec(70, '22', '0003334445', '               2026000125', '000000000000000000', '2', '1', '000123456792', '0'),
+    rec(80, '15', '0000000000000000000', '8327', '000045678901', '20261207', '12346', '000000000000120000', 'SEK', '00000002', ' '),
+    // TK70: 3–10 payments, 11–18 deductions, 19–26 extra references, 27–34 deposits
+    rec(34, '70', '00000003', '00000001', '00000004', '00000002')
+  ]
+
+  test('every field of every record comes back exactly', () => {
+    const result = parseBgmax(toLatin1(LINES))
+    expect(result.ok && result.warnings).toEqual([])
+    expect(result.ok && result.file).toEqual({
+      version: '01',
+      writtenAt: '2026-12-07T09:30:15.123456',
+      isTest: true,
+      totals: { payments: 3, deductions: 1, extraReferences: 4, deposits: 2 },
+      deposits: [
+        {
+          openingLine: 2,
+          line: 13,
+          receivingBankgiro: '55512346',
+          receivingPlusgiro: '4711118',
+          currency: 'SEK',
+          clearingNumber: '8327',
+          accountNumber: '45678901',
+          paymentDate: '2026-12-06',
+          serial: 12345,
+          amountOre: 1200000,
+          entryCount: 2,
+          depositType: 'K',
+          entries: [
+            {
+              line: 3,
+              position: 1,
+              kind: 'payment',
+              amountOre: 1234567,
+              senderBankgiro: '9876543',
+              reference: '2026000709',
+              referenceCode: 2,
+              paymentChannel: 3,
+              bgcSerial: '000123456789',
+              imageMarker: 1,
+              deductionCode: null,
+              extraReferences: [
+                { line: 4, reference: '2026000808', referenceCode: 2, amountOre: 600000 },
+                { line: 5, reference: '2026000907', referenceCode: 2, amountOre: 734567 },
+                { line: 6, reference: 'KREDIT 4', referenceCode: 4, amountOre: -100000 }
+              ],
+              subtotalsBalanced: true,
+              information: ['Faktura 2026-0008 och 2026-0009'],
+              payer: {
+                name: 'Kalles Plåt AB',
+                extraName: 'Avdelning Norr',
+                address: 'Storgatan 2',
+                postalCode: '123 45',
+                city: 'Storåker',
+                country: 'Norge',
+                countryCode: 'NO',
+                organisationNumber: '5567037485'
+              }
+            },
+            {
+              line: 12,
+              position: 2,
+              kind: 'deduction',
+              amountOre: 34567,
+              senderBankgiro: '9876543',
+              reference: 'KREDITFAKTURA 3',
+              referenceCode: 5,
+              paymentChannel: 3,
+              bgcSerial: '000123456790',
+              imageMarker: 1,
+              deductionCode: 2,
+              extraReferences: [],
+              subtotalsBalanced: null,
+              information: [],
+              payer: null
+            }
+          ]
+        },
+        {
+          openingLine: 14,
+          line: 18,
+          receivingBankgiro: '55512346',
+          receivingPlusgiro: null,
+          currency: 'SEK',
+          clearingNumber: '8327',
+          accountNumber: '45678901',
+          paymentDate: '2026-12-07',
+          serial: 12346,
+          amountOre: 120000,
+          entryCount: 2,
+          depositType: null,
+          entries: [
+            {
+              line: 15,
+              position: 1,
+              kind: 'payment',
+              amountOre: 50000,
+              senderBankgiro: '1112223',
+              reference: '2026000123',
+              referenceCode: 2,
+              paymentChannel: 1,
+              bgcSerial: '000123456791',
+              imageMarker: 0,
+              deductionCode: null,
+              extraReferences: [],
+              subtotalsBalanced: null,
+              information: [],
+              payer: null
+            },
+            {
+              line: 16,
+              position: 2,
+              kind: 'payment',
+              amountOre: 70000,
+              senderBankgiro: '3334445',
+              reference: '2026000124',
+              referenceCode: 2,
+              paymentChannel: 1,
+              bgcSerial: '000123456792',
+              imageMarker: 0,
+              deductionCode: null,
+              extraReferences: [{ line: 17, reference: '2026000125', referenceCode: 2, amountOre: 0 }],
+              subtotalsBalanced: null,
+              information: [],
+              payer: null
+            }
+          ]
+        }
+      ]
+    })
+  })
+
+  test('the builder writes the same columns as the manual', () => {
+    // Cross-check the other way: the builder's TK20 for the same values is
+    // the hand-typed line, padded to 80.
+    const built = buildBgmaxLines({
+      deposits: [
+        {
+          entries: [
+            { amountOre: 1234567, senderBankgiro: '9876543', reference: '2026000709', paymentChannel: 3, bgcSerial: '123456789', imageMarker: 1 }
+          ]
+        }
+      ]
+    })
+    expect(built[2]).toBe((LINES[2] ?? '').padEnd(80, ' '))
+  })
+})
 
 // ─── Official files ───────────────────────────────────────────────────────
 
@@ -419,6 +614,40 @@ describe('errors', () => {
     expect(codesOf(new Uint8Array(MAX_LINES - 1).fill(0x0a))).toEqual(['EMPTY_FILE'])
   })
 
+  test('🔑 FILE_TOO_LARGE — checked before anything reads the content', () => {
+    expect(codesOf(new Uint8Array(MAX_BYTES + 1).fill(0x41))).toEqual(['FILE_TOO_LARGE'])
+    // A huge file that is ALSO UTF-8 gets the size error: size comes first,
+    // so the UTF-8 check never decodes 16 MB of attacker bytes.
+    const hugeUtf8 = new Uint8Array(MAX_BYTES + 1).fill(0x41)
+    hugeUtf8.set([0xef, 0xbb, 0xbf])
+    expect(codesOf(hugeUtf8)).toEqual(['FILE_TOO_LARGE'])
+    // Exactly at the limit, size is not the problem (one 16 MB line is).
+    expect(codesOf(new Uint8Array(MAX_BYTES).fill(0x41))).toEqual(['LINE_TOO_LONG'])
+  })
+
+  test('🔑 CRLF counts as ONE line ending — the limit is the same for CRLF and LF files', () => {
+    // MAX_LINES − 1 line endings make MAX_LINES lines: allowed in both forms.
+    const crlfAtLimit = toLatin1(Array.from({ length: MAX_LINES }, () => ''), '\r\n', false)
+    const lfAtLimit = toLatin1(Array.from({ length: MAX_LINES }, () => ''), '\n', false)
+    expect(crlfAtLimit.length).toBe(2 * lfAtLimit.length) // twice the bytes…
+    expect(codesOf(crlfAtLimit)).toEqual(['EMPTY_FILE']) // …the same line count
+    expect(codesOf(lfAtLimit)).toEqual(['EMPTY_FILE'])
+    // One more line, and both are refused for it.
+    const crlfOver = toLatin1(Array.from({ length: MAX_LINES + 1 }, () => ''), '\r\n', false)
+    const lfOver = toLatin1(Array.from({ length: MAX_LINES + 1 }, () => ''), '\n', false)
+    expect(codesOf(crlfOver)).toEqual(['TOO_MANY_LINES'])
+    expect(codesOf(lfOver)).toEqual(['TOO_MANY_LINES'])
+  })
+
+  test('🔑 STRUCTURE — an extra reference whose sender bankgiro is not its payment’s (same BGC serial)', () => {
+    const lines = buildBgmaxLines({
+      deposits: [{ entries: [{ amountOre: 100, senderBankgiro: '9876543', extraReferences: [{ reference: '2026000709' }] }] }]
+    })
+    // Columns 3–12 of the TK22: another sender; the BGC serial (58–69) still matches.
+    lines[3] = `22${'0001112223'}${(lines[3] ?? '').slice(12)}`
+    expect(errorsOf(toLatin1(lines))).toMatchObject([{ code: 'STRUCTURE', line: 4 }])
+  })
+
   test('🔑 STRUCTURE — an extra reference whose BGC serial is not its payment’s', () => {
     const lines = buildBgmaxLines({
       deposits: [{ entries: [{ amountOre: 100, extraReferences: [{ reference: '2026000709' }] }] }]
@@ -508,6 +737,26 @@ describe('warnings — ignored, as the manual asks', () => {
     expect(result.warnings).toMatchObject([{ code: 'UNKNOWN_RECORD', line: 4 }])
     // The name record after it still belongs to the payment.
     expect(result.ok && result.file.deposits[0]?.entries[0]?.payer?.name).toBe('Kalles Plåt AB')
+  })
+
+  test.each([
+    ['blank-filled', ' '.repeat(35)],
+    ['left-aligned instead of zero-filled', '58411009823'.padEnd(35, ' ')],
+    ['a letter in it', `${'0'.repeat(19)}8327X00045678901`]
+  ])('UNREADABLE_ACCOUNT — a %s deposit account warns but does not block the import', (_name, account) => {
+    const lines = buildBgmaxLines(SMALL)
+    lines[4] = `15${account}${(lines[4] ?? '').slice(37)}`
+    const result = parseBgmax(toLatin1(lines))
+    expect(result.ok).toBe(true)
+    expect(result.warnings).toMatchObject([{ code: 'UNREADABLE_ACCOUNT', line: 5 }])
+    // Nothing is guessed from a shifted field: an unreadable part is null.
+    const deposit = result.ok ? result.file.deposits[0] : undefined
+    expect(deposit?.amountOre).toBe(125000)
+    if (account.startsWith('0')) {
+      expect(deposit).toMatchObject({ clearingNumber: '8327', accountNumber: null })
+    } else {
+      expect(deposit).toMatchObject({ clearingNumber: null, accountNumber: null })
+    }
   })
 
   test('SUSPICIOUS_DATE — a deposit dated after the file was written is reported, not refused', () => {
