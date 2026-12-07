@@ -36,10 +36,12 @@
 // phone), put something that changes with it into the AAD, e.g.
 // 'totp-secret:user:<id>:enrolment:<n>', so the old value stops opening.
 //
-// TRAPS — each verified on Bun 1.3.14 on 2026-10-04:
-//   1. Without { authTagLength: 16 }, decryption ACCEPTS a truncated tag:
-//      the first 4 bytes of a real tag open the ciphertext (only a DEP0182
-//      warning is printed). Forgery odds go from 2^-128 to 2^-32. We pass
+// TRAPS — verified on Bun 1.3.14 (2026-10-04) and re-checked on 1.4.4
+// (2026-12-07); see ADR 57:
+//   1. Without { authTagLength: 16 }, Bun 1.3 ACCEPTS a truncated tag: the
+//      first 4 bytes of a real tag open the ciphertext (only a DEP0182
+//      warning is printed). Forgery odds go from 2^-128 to 2^-32. Bun 1.4.4
+//      rejects it — but the production image is oven/bun:1.3-slim. We pass
 //      authTagLength AND check the tag is exactly 16 bytes before decrypting.
 //   2. decipher.update() returns plaintext BEFORE the tag is checked —
 //      with a wrong tag, update() alone happily returns the text. Only
