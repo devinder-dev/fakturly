@@ -1,12 +1,14 @@
 // bankid.test.ts — the BankID client against a fake transport: BankID's own
 // QR vectors, the requests we send, every collect status, error mapping,
-// the Swedish messages, mTLS configuration checks, and the pinned roots.
+// all 22 Swedish messages, mTLS configuration checks, the exact fetch call
+// (with globalThis.fetch stubbed), the runtime guard, and the pinned roots.
 // No network: the live server is in bankid-live.test.ts.
 
-import { describe, test, expect } from 'bun:test'
-import { createHash, createHmac, generateKeyPairSync, X509Certificate } from 'node:crypto'
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
+import { createHash, createHmac, createPrivateKey, generateKeyPairSync, X509Certificate } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
+  assertSafeBunVersion,
   autoStartUrl,
   bankIdUserMessage,
   BankIdError,
@@ -15,6 +17,8 @@ import {
   qrCodeData,
   qrSecondsSince,
   transportError,
+  type BankIdEnvironment,
+  type BankIdFlow,
   type BankIdHttpResponse,
   type BankIdPath,
   type BankIdTransport
@@ -167,11 +171,28 @@ describe('returnUrl — BankID’s app opens it with the user’s login, so it i
     ['"https:" without slashes — parses to another host', 'https:evil.example'],
     ['🔑 a tab: WHATWG drops it, and the host becomes fakturly-app.vercel.app.evil.example', `${APP_ORIGIN}\t.evil.example/`],
     ['a newline inside the path', `${APP_ORIGIN}/\nlogin`],
-    ['a leading space', ` ${APP_ORIGIN}/login`]
+    ['a leading space', ` ${APP_ORIGIN}/login`],
+    ['🔑 the allowed origin + ".evil.example" — a startsWith check would let it through', `${APP_ORIGIN}.evil.example/login`],
+    ['🔑 user:password@ the allowed host — URL.origin ignores it', 'https://user:secret@fakturly-app.vercel.app/login'],
+    ['a username alone', 'https://someone@fakturly-app.vercel.app/login'],
+    ['the allowed host as a USERNAME — the real host is evil.example', `${APP_ORIGIN}@evil.example/login`]
   ])('%s → refused', async (_name, returnUrl) => {
     const { promise, requests } = authWith(returnUrl, [APP_ORIGIN])
     await expect(promise).rejects.toThrow('returnUrl')
     expect(requests).toHaveLength(0)
+  })
+
+  test('🔑 at most 512 characters: 512 is sent, 513 is refused', async () => {
+    const base = `${APP_ORIGIN}/login#nonce=`
+    const exactly = (length: number) => base + 'n'.repeat(length - base.length)
+
+    const ok = authWith(exactly(512), [APP_ORIGIN])
+    await ok.promise
+    expect(ok.requests[0]?.body.returnUrl).toBe(exactly(512))
+
+    const tooLong = authWith(exactly(513), [APP_ORIGIN])
+    await expect(tooLong.promise).rejects.toThrow('at most 512')
+    expect(tooLong.requests).toHaveLength(0)
   })
 
   test('what is SENT is the canonical form that was checked', async () => {
@@ -317,6 +338,18 @@ describe('errors — mapped from what BankID actually sends', () => {
     expect((await failWith({ status: 502, contentType: 'text/html', body: '' })).retryable).toBe(false)
   })
 
+  test('🔑 only 200 is success: a 201, 202, 204 or 299 with a perfect body is still refused', async () => {
+    // BankID documents 200 as its only success. Any other status is an
+    // answer we do not understand — an order body under it is not trusted.
+    for (const status of [201, 202, 204, 299]) {
+      const { transport } = fakeTransport(() => json(status, ORDER))
+      const error = await errorFrom(createBankIdClient({ transport }).auth({ endUserIp: '192.0.2.10' }))
+      expect(error).toMatchObject({ kind: 'protocol', httpStatus: status, retryable: false })
+    }
+    const { transport } = fakeTransport(() => json(204, {}))
+    expect(await errorFrom(createBankIdClient({ transport }).cancel(ORDER.orderRef))).toMatchObject({ kind: 'protocol', httpStatus: 204 })
+  })
+
   test('200 that is not JSON, or not the documented shape → protocol', async () => {
     expect((await failWith({ status: 200, contentType: 'text/html', body: '<html/>' })).kind).toBe('protocol')
     expect((await failWith(json(200, { status: 'pending' }))).message).toContain('orderRef')
@@ -364,35 +397,77 @@ describe('bankIdUserMessage — BankID’s recommended Swedish messages', () => 
   const pending = (hintCode: string | null) => ({ orderRef: 'x', status: 'pending' as const, hintCode })
   const failed = (hintCode: string | null) => ({ orderRef: 'x', status: 'failed' as const, hintCode })
 
-  test.each([
-    ['outstandingTransaction', 'qr', 'RFA1', 'Starta BankID-appen.'],
-    ['outstandingTransaction', 'sameDevice', 'RFA13', 'Försöker starta BankID-appen.'],
-    ['noClient', 'qr', 'RFA1', 'Starta BankID-appen.'],
-    ['started', 'qr', 'RFA15', 'Söker efter BankID. Säkerställ att du har ett giltigt BankID på den här enheten.'],
-    ['userSign', 'qr', 'RFA9', 'Skriv in din säkerhetskod i BankID-appen och välj Identifiera eller Skriv under.'],
-    ['userMrtd', 'qr', 'RFA23', 'Fotografera och läs av din ID-handling med BankID-appen.'],
-    ['processing', 'qr', 'RFA21', 'En identifiering eller underskrift pågår.'],
-    ['somethingNew2027', 'qr', 'RFA21', 'En identifiering eller underskrift pågår.']
-  ] as const)('pending %p (%p) → %p', (hintCode, flow, code, text) => {
-    expect(bankIdUserMessage(pending(hintCode), flow)).toEqual({ rfa: code, text })
+  type Source = Parameters<typeof bankIdUserMessage>[0]
+  const apiError = (errorCode: string) => new BankIdError('api', 'x', { errorCode })
+
+  // Every one of BankID's 22 texts, word for word as on
+  // developers.bankid.com/ui-resources/user-messages (except RFA15 (B)'s typo
+  // "gitligt", corrected), reached through the code that shows it. One
+  // changed letter anywhere in the module fails here.
+  const TEXTS: Array<[string, Source, BankIdFlow, string, string]> = [
+    ['pending outstandingTransaction, QR', pending('outstandingTransaction'), 'qr', 'RFA1', 'Starta BankID-appen.'],
+    ['pending noClient', pending('noClient'), 'qr', 'RFA1', 'Starta BankID-appen.'],
+    ['failed cancelled', failed('cancelled'), 'qr', 'RFA3', 'Åtgärden avbröts. Försök igen.'],
+    ['error alreadyInProgress', apiError('alreadyInProgress'), 'qr', 'RFA4', 'En identifiering eller underskrift pågår redan för ditt personnummer. Försök igen.'],
+    ['transport error', new BankIdError('transport', 'x'), 'qr', 'RFA5', 'Något gick fel. Försök igen.'],
+    ['failed userCancel', failed('userCancel'), 'qr', 'RFA6', 'Åtgärden avbröts.'],
+    [
+      'failed expiredTransaction',
+      failed('expiredTransaction'),
+      'qr',
+      'RFA8',
+      'BankID-appen svarar inte. Kontrollera att den är startad och att du har internetanslutning. Försök sedan igen.'
+    ],
+    ['pending userSign', pending('userSign'), 'qr', 'RFA9', 'Skriv in din säkerhetskod i BankID-appen och välj Identifiera eller Skriv under.'],
+    ['pending outstandingTransaction, same device', pending('outstandingTransaction'), 'sameDevice', 'RFA13', 'Försöker starta BankID-appen.'],
+    ['pending started (B)', pending('started'), 'qr', 'RFA15', 'Söker efter BankID. Säkerställ att du har ett giltigt BankID på den här enheten.'],
+    [
+      'failed certificateErr',
+      failed('certificateErr'),
+      'qr',
+      'RFA16',
+      'Ditt BankID är för gammalt eller spärrat. Använd ett annat BankID eller skaffa ett nytt hos din bank.'
+    ],
+    [
+      'failed startFailed, same device (A)',
+      failed('startFailed'),
+      'sameDevice',
+      'RFA17',
+      'Du verkar inte ha BankID-appen/programmet. Installera den och skaffa ett BankID hos din bank.'
+    ],
+    ['failed startFailed, QR (B)', failed('startFailed'), 'qr', 'RFA17', 'Misslyckades att läsa av QR-koden. Starta BankID-appen och läs av QR-koden.'],
+    ['pending processing', pending('processing'), 'qr', 'RFA21', 'En identifiering eller underskrift pågår.'],
+    ['pending, a code BankID adds later', pending('somethingNew2027'), 'qr', 'RFA21', 'En identifiering eller underskrift pågår.'],
+    ['failed, a code BankID adds later', failed('somethingNew2027'), 'qr', 'RFA22', 'Något gick fel. Försök igen.'],
+    ['pending userMrtd', pending('userMrtd'), 'qr', 'RFA23', 'Fotografera och läs av din ID-handling med BankID-appen.'],
+    ['pending userFace', pending('userFace'), 'qr', 'RFA24', 'Gör en ansiktsigenkänning i BankID-appen.'],
+    ['pending userStepUp', pending('userStepUp'), 'qr', 'RFA25', 'Välj hur du vill bekräfta din identitet i BankID-appen.'],
+    ['failed mrtdVerificationFailed', failed('mrtdVerificationFailed'), 'qr', 'RFA26', 'Kontrollen av din ID-handling misslyckades. Försök igen.'],
+    ['failed facialRecognitionFailed', failed('facialRecognitionFailed'), 'qr', 'RFA27', 'Ansiktsigenkänningen misslyckades. Försök igen.'],
+    [
+      'failed nfcNotSupportedByDevice',
+      failed('nfcNotSupportedByDevice'),
+      'qr',
+      'RFA28',
+      'Din enhet saknar den läsare som behövs för att kontrollera ID-handlingar.'
+    ],
+    [
+      'failed multipleBankIdsOnDevice',
+      failed('multipleBankIdsOnDevice'),
+      'qr',
+      'RFA29',
+      'Du har flera BankID på din enhet. Du behöver radera alla utom ett BankID för att kunna slutföra identifieringen. Det gör du under Meny - Inställningar i din BankID-app.'
+    ],
+    ['failed stepUpFailed', failed('stepUpFailed'), 'qr', 'RFA30', 'Bekräftelsen av din identitet misslyckades. Försök igen.']
+  ]
+
+  test.each(TEXTS)('%s', (_name, source, flow, rfa, text) => {
+    expect(bankIdUserMessage(source, flow)).toEqual({ rfa, text })
   })
 
-  test.each([
-    ['expiredTransaction', 'qr', 'RFA8'],
-    ['certificateErr', 'qr', 'RFA16'],
-    ['userCancel', 'qr', 'RFA6'],
-    ['cancelled', 'qr', 'RFA3'],
-    ['startFailed', 'qr', 'RFA17'],
-    ['startFailed', 'sameDevice', 'RFA17'],
-    ['multipleBankIdsOnDevice', 'qr', 'RFA29'],
-    ['somethingNew2027', 'qr', 'RFA22']
-  ] as const)('failed %p (%p) → %p', (hintCode, flow, code) => {
-    expect(bankIdUserMessage(failed(hintCode), flow).rfa).toBe(code)
-  })
-
-  test('startFailed: "couldn’t read the QR code" only in the QR flow', () => {
-    expect(bankIdUserMessage(failed('startFailed'), 'qr').text).toContain('QR-koden')
-    expect(bankIdUserMessage(failed('startFailed'), 'sameDevice').text).toContain('Installera den')
+  test('the table covers all 22 of BankID’s texts', () => {
+    // RFA5 and RFA22 share a text; RFA17 (A) and (B) share an id.
+    expect(new Set(TEXTS.map(([, , , rfa, text]) => `${rfa}: ${text}`)).size).toBe(22)
   })
 
   test.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])(
@@ -457,6 +532,117 @@ describe('createFetchTransport — configuration fails at boot, not at the first
       'not valid until'
     )
   })
+
+  test.each(['constructor', '__proto__', 'toString', 'hasOwnProperty', 'staging', ''])(
+    '🔑 environment %p is refused — an inherited key would mean no pinned CA at all',
+    (environment) => {
+      expect(() => createFetchTransport({ ...config, passphrase: 'qwerty123', environment: environment as BankIdEnvironment })).toThrow(
+        'environment must be test or production'
+      )
+    }
+  )
+
+  test('🔑 the running Bun version is checked first — a leaking runtime gets no transport', () => {
+    const running = process.versions.bun
+    try {
+      process.versions.bun = '1.3.14'
+      expect(() => createFetchTransport({ ...config, passphrase: 'qwerty123' })).toThrow('needs Bun ≥ 1.4.3')
+      delete process.versions.bun // not Bun at all: Node's fetch would ignore `tls`
+      expect(() => createFetchTransport({ ...config, passphrase: 'qwerty123' })).toThrow('version is unknown')
+    } finally {
+      process.versions.bun = running
+    }
+  })
+})
+
+describe('assertSafeBunVersion — oven-sh/bun#43684, fixed in 1.4.3', () => {
+  test.each(['1.3.14', '1.4.2', '1.3.7', '0.9.99', '1.4.3-canary.7'])('🔑 %p is refused', (version) => {
+    expect(() => assertSafeBunVersion(version)).toThrow('needs Bun ≥ 1.4.3')
+  })
+
+  test.each(['1.4.3', '1.4.4', '1.5.0', '1.10.0', '2.0.0', '1.4.4-canary.1+3f2a9c1'])('%p is accepted', (version) => {
+    expect(() => assertSafeBunVersion(version)).not.toThrow()
+  })
+
+  test.each([undefined, '', 'latest', '1.4', 'v1.4.3', '1.4.3 '])('an unreadable version (%p) is refused — fail closed', (version) => {
+    expect(() => assertSafeBunVersion(version)).toThrow('version is unknown')
+  })
+})
+
+describe('createFetchTransport — the exact fetch call (globalThis.fetch stubbed)', () => {
+  const config = { certificatePem: TEST_CERT_PEM, privateKeyPem: TEST_CERT_PEM, passphrase: 'qwerty123', now: () => Date.UTC(2026, 11, 8) }
+  // What fetch must get: ONE clean certificate (the fixture also holds the
+  // encrypted key and "Bag Attributes" lines) and the key in the clear.
+  const CLEAN_CERT = new X509Certificate(TEST_CERT_PEM).toString()
+  const CLEAR_KEY = createPrivateKey({ key: TEST_CERT_PEM, format: 'pem', passphrase: 'qwerty123' })
+    .export({ type: 'pkcs8', format: 'pem' })
+    .toString()
+
+  type SentInit = RequestInit & { tls?: Record<string, unknown> }
+  let realFetch: typeof fetch
+  beforeEach(() => {
+    realFetch = globalThis.fetch
+  })
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  function stubFetch(respond: (init: SentInit) => Promise<Response>) {
+    const calls: Array<{ url: string; init: SentInit }> = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), init: init ?? {} })
+      return respond(init ?? {})
+    }) as typeof fetch
+    return calls
+  }
+  const okJson = async () => new Response('{"orderRef":"x"}', { status: 200, headers: { 'content-type': 'application/json' } })
+
+  test('🔑 test environment: URL, POST, exact headers, no redirects, a timeout, the pinned test root', async () => {
+    const calls = stubFetch(okJson)
+    const answer = await createFetchTransport({ ...config, environment: 'test' })('/auth', { endUserIp: '192.0.2.10' })
+
+    expect(answer).toEqual({ status: 200, contentType: 'application/json', body: '{"orderRef":"x"}' })
+    expect(calls).toHaveLength(1)
+    const { url, init } = calls[0] as { url: string; init: SentInit }
+    expect(url).toBe('https://appapi2.test.bankid.com/rp/v6.0/auth')
+    expect(init.method).toBe('POST')
+    // Exactly this header and no other — "; charset=utf-8" is a 415.
+    expect(init.headers).toEqual({ 'content-type': 'application/json' })
+    expect(init.body).toBe('{"endUserIp":"192.0.2.10"}')
+    expect(init.redirect).toBe('error')
+    expect(init.signal).toBeInstanceOf(AbortSignal)
+    expect(init.signal?.aborted).toBe(false)
+    expect(init.tls).toEqual({ cert: CLEAN_CERT, key: CLEAR_KEY, ca: BANKID_TLS_ROOT_CA.test.pem, rejectUnauthorized: true })
+  })
+
+  test('🔑 production environment: production URL, the pinned PRODUCTION root', async () => {
+    const calls = stubFetch(okJson)
+    await createFetchTransport({ ...config, environment: 'production' })('/collect', { orderRef: 'x' })
+    expect(calls[0]?.url).toBe('https://appapi2.bankid.com/rp/v6.0/collect')
+    expect(calls[0]?.init.tls?.ca).toBe(BANKID_TLS_ROOT_CA.production.pem)
+    expect(calls[0]?.init.tls?.rejectUnauthorized).toBe(true)
+  })
+
+  test('the signal is a timeout: no answer within timeoutMs → a retryable TimeoutError on /collect', async () => {
+    stubFetch(
+      (init) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+        })
+    )
+    const started = performance.now()
+    const error = await errorFrom(createFetchTransport({ ...config, environment: 'test', timeoutMs: 25 })('/collect', { orderRef: 'x' }))
+    expect(performance.now() - started).toBeGreaterThanOrEqual(20)
+    expect(error).toMatchObject({ kind: 'transport', retryable: true, message: 'BankID /collect: no answer (TimeoutError)' })
+  })
+
+  test('a refused certificate from fetch comes out as "TLS refused", never retryable', async () => {
+    stubFetch(async () => {
+      throw Object.assign(new TypeError('unable to verify the first certificate'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' })
+    })
+    const error = await errorFrom(createFetchTransport({ ...config, environment: 'test' })('/collect', { orderRef: 'x' }))
+    expect(error).toMatchObject({ kind: 'transport', retryable: false, message: 'BankID /collect: TLS refused (UNABLE_TO_VERIFY_LEAF_SIGNATURE)' })
+  })
 })
 
 describe('transportError — a refused certificate is not a network blip', () => {
@@ -508,7 +694,11 @@ describe('pinned certificates', () => {
     expect(Date.parse(certificate.validTo)).toBe(Date.parse(environment === 'test' ? 'Dec 31 12:39:31 2034 GMT' : 'Dec 31 12:34:07 2034 GMT'))
   })
 
-  test('the documented fingerprints, as published by BankID, character for character', () => {
+  // BankID publishes the PEM text, not fingerprints. These SHA-256s were
+  // computed from the published PEMs (2026-12-07). Spelled out here as well,
+  // so replacing a root's PEM AND its pin together still fails a test — a
+  // root change must show up in a review of this file.
+  test('🔑 the pinned fingerprints are fixed here too, independently of bankidCertificates.ts', () => {
     expect(BANKID_TLS_ROOT_CA.production.sha256).toBe(
       'E6:A2:D4:5C:0A:10:51:C9:59:42:86:49:F8:6A:09:A9:B2:15:2C:D5:51:99:3C:C2:EB:4C:F0:94:BD:AC:BE:CB'
     )

@@ -67,6 +67,11 @@ describe('🔑 one file typed column by column from the manual (tables 2–17)',
   //
   // `rec` only joins the pieces and checks the line ends at the column the
   // manual says — so a miscounted piece fails loudly, not silently.
+  //
+  // Four fields fill their WHOLE width, starting and ending with a character
+  // that is neither blank nor a padding zero — the plusgiro, the TK25 text,
+  // the TK26 extra name and the TK27 postal code. Padded values hid a field
+  // read one column short: trimming the blanks or zeros gave the same answer.
   const rec = (endColumn: number, ...pieces: string[]): string => {
     const line = pieces.join('')
     if (line.length !== endColumn) throw new Error(`"${line.slice(0, 2)}" record is ${line.length} characters, expected ${endColumn}`)
@@ -77,7 +82,7 @@ describe('🔑 one file typed column by column from the manual (tables 2–17)',
     // TK01: 3–22 layout, 23–24 version, 25–44 timestamp, 45 test marker
     rec(45, '01', 'BGMAX               ', '01', '20261207093015123456', 'T'),
     // TK05: 3–12 receiving bankgiro, 13–22 plusgiro, 23–25 currency
-    rec(25, '05', '0055512346', '0004711118', 'SEK'),
+    rec(25, '05', '0055512346', '4711118123', 'SEK'),
     // TK20: 3–12 sender, 13–37 reference (code 2: right-aligned), 38–55 amount,
     // 56 reference code, 57 channel, 58–69 BGC serial, 70 image marker
     rec(70, '20', '0009876543', '               2026000709', '000000000001234567', '2', '3', '000123456789', '1'),
@@ -85,11 +90,11 @@ describe('🔑 one file typed column by column from the manual (tables 2–17)',
     rec(70, '22', '0009876543', '               2026000907', '000000000000734567', '2', '3', '000123456789', '1'),
     rec(70, '23', '0009876543', 'KREDIT 4                 ', '000000000000100000', '4', '3', '000123456789', '1'),
     // TK25: 3–52 information text
-    rec(52, '25', 'Faktura 2026-0008 och 2026-0009'.padEnd(50, ' ')),
+    rec(52, '25', 'Faktura 2026-0008 och 2026-0009 samt ränta 1234 kr'),
     // TK26: 3–37 name, 38–72 extra name
-    rec(72, '26', 'Kalles Plåt AB'.padEnd(35, ' '), 'Avdelning Norr'.padEnd(35, ' ')),
+    rec(72, '26', 'Kalles Plåt AB'.padEnd(35, ' '), 'Avdelning Norr, Ekonomi och Lön 17B'),
     // TK27: 3–37 address, 38–46 postal code
-    rec(46, '27', 'Storgatan 2'.padEnd(35, ' '), '123 45   '),
+    rec(46, '27', 'Storgatan 2'.padEnd(35, ' '), 'SE-123 45'),
     // TK28: 3–37 city, 38–72 country, 73–74 country code
     rec(74, '28', 'Storåker'.padEnd(35, ' '), 'Norge'.padEnd(35, ' '), 'NO'),
     // TK29: 3–14 organisation number
@@ -121,7 +126,7 @@ describe('🔑 one file typed column by column from the manual (tables 2–17)',
           openingLine: 2,
           line: 13,
           receivingBankgiro: '55512346',
-          receivingPlusgiro: '4711118',
+          receivingPlusgiro: '4711118123',
           currency: 'SEK',
           clearingNumber: '8327',
           accountNumber: '45678901',
@@ -149,12 +154,12 @@ describe('🔑 one file typed column by column from the manual (tables 2–17)',
                 { line: 6, reference: 'KREDIT 4', referenceCode: 4, amountOre: -100000 }
               ],
               subtotalsBalanced: true,
-              information: ['Faktura 2026-0008 och 2026-0009'],
+              information: ['Faktura 2026-0008 och 2026-0009 samt ränta 1234 kr'],
               payer: {
                 name: 'Kalles Plåt AB',
-                extraName: 'Avdelning Norr',
+                extraName: 'Avdelning Norr, Ekonomi och Lön 17B',
                 address: 'Storgatan 2',
-                postalCode: '123 45',
+                postalCode: 'SE-123 45',
                 city: 'Storåker',
                 country: 'Norge',
                 countryCode: 'NO',

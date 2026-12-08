@@ -108,8 +108,9 @@ export type BankIdTlsConfig = {
   /** PEM holding its private key, usually encrypted. May be the same file. */
   privateKeyPem: string
   passphrase?: string
-  /** The CA to trust. Defaults to BankID's pinned root for the environment. */
-  caPem?: string
+  // No CA option, on purpose: the trusted root is ALWAYS BankID's pinned one
+  // for the environment (bankidCertificates.ts). A config switch for it would
+  // be one env var away from trusting an attacker's CA.
   /** Per request. ADR 51: every outbound call has a timeout. */
   timeoutMs?: number
   /** For the certificate validity check at construction. */
@@ -124,31 +125,72 @@ type BunTlsRequestInit = RequestInit & {
   tls: { cert: string; key: string; ca: string; rejectUnauthorized: boolean }
 }
 
+/** The first Bun whose fetch keeps our certificate from a server it refuses. */
+export const MIN_SAFE_BUN_VERSION = '1.4.3'
+
+/**
+ * Throws unless `version` is Bun 1.4.3 or later. Exported so the tests can
+ * hand it any version; createFetchTransport passes the running one.
+ *
+ * WHY: Bun before 1.4.3 sends the client certificate to a server that then
+ * FAILS verification (oven-sh/bun#43684). Reproduced 2026-12-07: on 1.3.14 a
+ * server with a self-signed certificate received ours although fetch refused
+ * it; on 1.4.4 it received nothing. Only the certificate leaks — never the
+ * key or a request — but a man-in-the-middle learns exactly who we are at
+ * BankID. So the live client refuses to exist on such a runtime (ADR 59).
+ *
+ * Fails closed:
+ *   - undefined — not Bun at all. Node's fetch ignores the `tls` option: no
+ *     client certificate and no pinned root.
+ *   - anything that is not MAJOR.MINOR.PATCH
+ *   - a pre-release of 1.4.3 itself (1.4.3-canary.N): semver orders it
+ *     BEFORE 1.4.3, and it may predate the fix.
+ * Numbers are compared as numbers: '1.10.0' is newer than '1.4.3', although
+ * it sorts before it as text.
+ */
+export function assertSafeBunVersion(version: string | undefined): void {
+  const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version ?? '')
+  if (!match) {
+    throw new Error(`BankID: needs Bun ≥ ${MIN_SAFE_BUN_VERSION}; the runtime's version is unknown`)
+  }
+  const actual = [Number(match[1]), Number(match[2]), Number(match[3])]
+  const minimum = MIN_SAFE_BUN_VERSION.split('.').map(Number)
+  const index = actual.findIndex((part, i) => part !== minimum[i])
+  const older = index === -1 ? match[4] !== undefined : (actual[index] ?? 0) < (minimum[index] ?? 0)
+  if (older) {
+    throw new Error(
+      `BankID: needs Bun ≥ ${MIN_SAFE_BUN_VERSION} (older versions send the client certificate to servers they refuse, oven-sh/bun#43684); this is ${match[0]}`
+    )
+  }
+}
+
 /**
  * fetch over mutual TLS: our RP certificate proves who we are, and ONLY
- * BankID's own root CA is trusted for who they are.
+ * BankID's own root CA is trusted for who they are — there is no option to
+ * trust another.
  *
- * Everything that can be wrong with the configuration fails HERE, at boot,
- * not at the first login:
+ * Everything that can be wrong fails HERE, at boot, not at the first login:
+ *   - a runtime that leaks the certificate (assertSafeBunVersion)
+ *   - an environment that is not 'test' or 'production'
  *   - a wrong passphrase. TRAP: handed to fetch, it surfaces as a misleading
  *     "FailedToOpenSocket"; createPrivateKey says ERR_OSSL_BAD_DECRYPT now.
  *   - a key that is not the certificate's (X509Certificate.checkPrivateKey)
  *   - a certificate that is expired or not yet valid
  *
- * RUNTIME: Bun before 1.4.3 sends the client certificate to a server that
- * then FAILS verification (oven-sh/bun#43684). Reproduced locally: on 1.3.14
- * a server with a self-signed certificate received ours although fetch
- * refused it; on 1.4.4 it received nothing. Only the certificate leaks —
- * never the key or a request — but the API image must run Bun ≥ 1.4.3
- * before this client is used in production (ADR 59).
- *
  * Native fetch rather than node:https with an Agent: the Agent ignored its
  * TLS options before Bun 1.3.7 (oven-sh/bun#23985 → #21643).
  */
 export function createFetchTransport(config: BankIdTlsConfig): BankIdTransport {
-  const baseUrl = BANKID_BASE_URLS[config.environment]
-  if (!baseUrl) throw new Error('BankID: unknown environment')
-  const caPem = config.caPem ?? BANKID_TLS_ROOT_CA[config.environment].pem
+  assertSafeBunVersion(process.versions.bun)
+  // Own properties only: environment 'constructor' would otherwise find
+  // Object.prototype.constructor as a "base URL" and an undefined CA — and
+  // fetch without a CA trusts the system store, i.e. any public CA.
+  const environment = config.environment
+  if (!Object.hasOwn(BANKID_BASE_URLS, environment) || !Object.hasOwn(BANKID_TLS_ROOT_CA, environment)) {
+    throw new Error('BankID: environment must be test or production')
+  }
+  const baseUrl = BANKID_BASE_URLS[environment]
+  const caPem = BANKID_TLS_ROOT_CA[environment].pem
   const timeoutMs = config.timeoutMs ?? 10_000
 
   let key: KeyObject
@@ -514,6 +556,12 @@ function checkReturnUrl(returnUrl: string, allowedOrigins: readonly string[]): s
     throw new Error('BankID: returnUrl is not a URL')
   }
   if (url.protocol !== 'https:') throw new Error('BankID: returnUrl must be https')
+  // The origin ignores user:password@, so it would pass the allowlist. Such a
+  // URL is never ours, puts a credential where logs see it, and is the shape
+  // of a link built to look like another site.
+  if (url.username !== '' || url.password !== '') throw new Error('BankID: returnUrl must not contain a username or password')
+  // Exact origin match — never startsWith: https://fakturly.se.evil.example
+  // starts with https://fakturly.se.
   if (!allowedOrigins.includes(url.origin)) throw new Error('BankID: returnUrl origin is not in allowedReturnOrigins')
   if (url.href.length > 512) throw new Error('BankID: returnUrl must be at most 512 characters')
   return url.href
@@ -571,7 +619,10 @@ function rfa(key: RfaKey): BankIdUserMessage {
 
 const PENDING: Readonly<Record<string, RfaKey>> = {
   noClient: 'RFA1',
-  started: 'RFA15B', // (A) is for BankID on a card or file on a computer — not supported here
+  // (A) is for the BankID program on a computer, (B) for the app on a phone.
+  // Only the login UI knows which device it is on; wave 2 picks (A) there
+  // and adds its text (ADR 59). Until then, (B).
+  started: 'RFA15B',
   userMrtd: 'RFA23',
   userSign: 'RFA9',
   processing: 'RFA21',
@@ -596,9 +647,11 @@ const FAILED: Readonly<Record<string, RfaKey>> = {
  * following the actions in BankID's API reference. Unknown codes get BankID's
  * general messages (RFA21 while pending, RFA22 otherwise), as it instructs.
  *
- * Two choices are ours, because BankID publishes no rule for its (A)/(B)
- * variants: startFailed is RFA17 (B) "couldn't read the QR code" in the QR
- * flow and (A) on the same device; started is always RFA15 (B).
+ * One choice is ours, because BankID publishes no rule for RFA17's (A)/(B):
+ * startFailed is (B) "couldn't read the QR code" in the QR flow and (A) on
+ * the same device. RFA15's texts name their device themselves ((A) "den här
+ * datorn", (B) "den här enheten"); started is (B) until wave 2 can tell the
+ * desktop program from a phone.
  */
 export function bankIdUserMessage(
   source: Exclude<BankIdCollect, { status: 'complete' }> | BankIdError,
@@ -650,7 +703,11 @@ export type StubBankIdOptions = BankIdClientOptions & {
    * returned when the order asked for it (returnRisk), as the real server does.
    */
   outcome?: { status: 'complete'; user?: BankIdUser; risk?: 'low' | 'moderate' | 'high' } | { status: 'failed'; hintCode: string }
-  /** An order nobody completes fails with startFailed after this (default 30 s, like the real server). */
+  /**
+   * An order the app has not picked up fails with startFailed after this
+   * (default 30 s, like the real server). Once it has reported userSign the
+   * user is in the app, and the limit no longer applies.
+   */
   orderTtlMs?: number
   /**
    * The device address BankID reports. Default: the endUserIp — true for the
@@ -669,7 +726,8 @@ const STUB_MAX_ORDERS = 10_000
  * as the test server measured on 2026-12-07:
  *   - an order can be collected until it ends; after that, and after
  *     /cancel, collect answers 400 invalidParameters "No such order"
- *   - an order still open after orderTtlMs fails with startFailed
+ *   - an order still at outstandingTransaction after orderTtlMs fails with
+ *     startFailed; once it has reported userSign, time no longer fails it
  *   - /auth without endUserIp is 400 invalidParameters "Missing endUserIp"
  */
 export function createStubBankIdTransport(options: StubBankIdOptions = {}): BankIdTransport {
@@ -679,7 +737,8 @@ export function createStubBankIdTransport(options: StubBankIdOptions = {}): Bank
   const ttlMs = options.orderTtlMs ?? 30_000
   if (!Number.isInteger(completeAfter) || completeAfter < 1) throw new Error('completeAfterCollects must be ≥ 1')
 
-  type StubOrder = { createdAt: number; collects: number; endUserIp: string; returnRisk: boolean }
+  // pickedUp: the order has reported userSign — the user is in the app.
+  type StubOrder = { createdAt: number; collects: number; pickedUp: boolean; endUserIp: string; returnRisk: boolean }
   const orders = new Map<string, StubOrder>()
 
   // Abandoned orders are forgotten, so a long-running demo cannot grow the
@@ -707,7 +766,7 @@ export function createStubBankIdTransport(options: StubBankIdOptions = {}): Bank
       const createdAt = now()
       evict(createdAt)
       const orderRef = randomUUID()
-      orders.set(orderRef, { createdAt, collects: 0, endUserIp, returnRisk: body.returnRisk === true })
+      orders.set(orderRef, { createdAt, collects: 0, pickedUp: false, endUserIp, returnRisk: body.returnRisk === true })
       return json(200, { orderRef, autoStartToken: randomUUID(), qrStartToken: randomUUID(), qrStartSecret: randomUUID() })
     }
 
@@ -721,13 +780,16 @@ export function createStubBankIdTransport(options: StubBankIdOptions = {}): Bank
     }
 
     // /collect. Once an order has ended, it is gone: "An order can't be collected twice."
-    if (now() - order.createdAt > ttlMs) {
+    // The 30-second start limit is for an order nobody has picked up.
+    if (!order.pickedUp && now() - order.createdAt > ttlMs) {
       orders.delete(orderRef)
       return json(200, { orderRef, status: 'failed', hintCode: 'startFailed' })
     }
     order.collects += 1
     if (order.collects < completeAfter) {
-      return json(200, { orderRef, status: 'pending', hintCode: order.collects === 1 ? 'outstandingTransaction' : 'userSign' })
+      if (order.collects === 1) return json(200, { orderRef, status: 'pending', hintCode: 'outstandingTransaction' })
+      order.pickedUp = true
+      return json(200, { orderRef, status: 'pending', hintCode: 'userSign' })
     }
     orders.delete(orderRef)
     if (outcome.status === 'failed') return json(200, { orderRef, status: 'failed', hintCode: outcome.hintCode })

@@ -1294,9 +1294,14 @@ database, and is wired up in wave 2.
 - **Never throws on content.** Errors have line numbers and Swedish
   messages. The parser stops after the first pass that finds errors
   (bytes, then lines, records, totals), so one fault is reported once.
-  It checks `MAX_BYTES` (~16 MB) and `MAX_LINES` (200 000) on the raw
-  bytes before anything is decoded. Lines are never padded into copies:
-  a 2 MiB upload of line endings once cost ~470 MB.
+  The byte pass runs in this order:
+  1. `MAX_BYTES` (~16 MB), before anything reads the content;
+  2. the encoding check, which may trial-decode the bytes as UTF-8 — at
+     most `MAX_BYTES` of them, thanks to step 1;
+  3. `MAX_LINES` (200 000), counted on the raw bytes before the text is split.
+
+  Lines are never padded into copies: a 2 MiB upload of line endings once
+  cost ~470 MB.
 - **Cross-checks:**
   - each deposit equals payments minus deductions
   - the record counts, and the end-record totals (TK23 counts with TK22)
@@ -1316,14 +1321,24 @@ database, and is wired up in wave 2.
 **Decision — BankID (`lib/bankid.ts`, `lib/bankidCertificates.ts`):**
 
 - RP API v6.0 over **mutual TLS with native `fetch`**:
-  - The base URL is fixed per environment.
-  - Only BankID's own TLS root is trusted for that environment, pinned
-    with its SHA-256. BankID: "use the issuer of the certificate as
-    trusted root".
+  - The base URL is fixed per environment, looked up with `Object.hasOwn`
+    (an environment named `constructor` must not find a prototype member
+    and an undefined CA, which would mean the system store).
+  - Only BankID's own TLS root for that environment is trusted. BankID:
+    "use the issuer of the certificate as trusted root". The root is pinned
+    as PEM text in `bankidCertificates.ts`, and **no config can change it**:
+    there is no CA option. Its SHA-256 fingerprint is checked **by a test,
+    not at runtime** — the test computes it from the PEM and compares it
+    with a value written out in the test itself.
   - `redirect: 'error'`, so our certificate never follows a redirect.
   - A 10-second timeout (ADR 51).
   - The content type is exactly `application/json`: `; charset=utf-8` is a 415.
 - **Configuration fails at boot**, not at the first login:
+  - **The runtime:** `createFetchTransport` throws on Bun below 1.4.3
+    (`assertSafeBunVersion`, bun#43684), so no live client can exist on a
+    runtime that leaks its certificate. A pre-release of 1.4.3 counts as
+    older, and a runtime that is not Bun at all is refused too: Node's
+    `fetch` ignores the `tls` option.
   - The key is decrypted with `createPrivateKey`. A wrong passphrase
     otherwise surfaces later as a misleading `FailedToOpenSocket`.
   - `checkPrivateKey` confirms the key belongs to the certificate.
@@ -1341,12 +1356,17 @@ database, and is wired up in wave 2.
   example is pinned for 0, 1 and 2 seconds. The secret never leaves the
   server.
 - **User messages:** BankID's RFA texts verbatim, except one typo in
-  RFA15 (B). The (A)/(B) choice is ours, because no rule is published.
+  RFA15 (B) ("gitligt"). All 22 are pinned word for word by a table test.
+  For RFA17 the (A)/(B) choice is ours, because no rule is published:
+  (B) "couldn't read the QR code" in the QR flow, (A) on the same device.
+  RFA15's texts name their device themselves — see the wave-2 note below.
 - **The stub is a transport.** It gives the same statuses and bodies the
   live test server gave, so it runs through the same parsing as production:
   - 400 "No such order" after `/cancel` and after an order ends (not
     `failed/cancelled`)
-  - `startFailed` after 30 s
+  - `startFailed` after 30 s, but only while the order is still
+    `outstandingTransaction`: once it has reported `userSign`, the user is
+    in the app and time no longer fails it
   - Live tests (network-gated) pin those behaviours.
 
 **Measured runtime behaviour (2026-12-07):**
@@ -1383,12 +1403,21 @@ database, and is wired up in wave 2.
   a man-in-the-middle with any certificate receives our RP certificate. The
   private key and the request do not leak. `tests/unit/bankid-tls-runtime.test.ts`
   fails on 1.3.14 by design. CI runs the latest Bun, so it cannot catch the
-  image; the Dockerfile change is wave 2's.
+  image. Because of the runtime guard, the live client cannot even be built
+  on 1.3: if wave 2 wires it up before the image moves, the API fails at
+  boot instead of leaking. The Dockerfile change is a separate PR, and the
+  owner decides when.
 - `endUserIp` comes from `lib/clientIp.ts`, never a proxy's address.
 - **Same-device flows only** compare `completionData.device.ipAddress` with
   it (session fixation), after normalising `::ffff:a.b.c.d`. In the QR flow
   it is the phone's address. They also use `returnUrl` with a nonce, on an
   origin in `allowedReturnOrigins`, not the deprecated `redirect`.
+- **hintCode `started` → RFA15 (A) in the desktop program, RFA15 (B) on a
+  phone.** BankID's own texts say so: (A) "på den här datorn … sätt in
+  kortet i kortläsaren", (B) "på den här enheten". The library shows (B)
+  for now; only the login UI knows the device, so wave 2 passes it in and
+  adds the (A) text. That text has a typo of its own on BankID's page: no
+  space in "datorn.Om".
 - `env.ts` refuses the BankID stub when `NODE_ENV=production` (as ADR 35
   does for Stripe and Resend). With the stub on, anyone logs in as whoever
   the stub identity maps to. Decide explicitly what `DEMO_MODE` does.

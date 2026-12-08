@@ -27,8 +27,28 @@ const KEY = createPrivateKey({ key: PEM, format: 'pem', passphrase: 'qwerty123' 
 // A documentation address (RFC 5737): BankID only needs a well-formed IP here.
 const END_USER_IP = '192.0.2.10'
 
-const live = (caPem?: string) =>
-  createLiveBankIdClient({ environment: 'test', certificatePem: PEM, privateKeyPem: PEM, passphrase: 'qwerty123', caPem })
+const live = () => createLiveBankIdClient({ environment: 'test', certificatePem: PEM, privateKeyPem: PEM, passphrase: 'qwerty123' })
+
+/**
+ * TEST-ONLY SEAM. The library has no way to choose its CA — that is the
+ * point: the pinned root cannot be switched by config. To show that the real
+ * TLS stack enforces the pin, this swaps `tls.ca` on the request's way OUT of
+ * the transport, then hands it to Bun's real fetch. It lives here, not in
+ * src/, so production code cannot reach it; `finally` puts fetch back.
+ */
+async function withCaSwappedTo<T>(caPem: string, run: () => Promise<T>): Promise<T> {
+  const realFetch = globalThis.fetch
+  const swapping = (input: string | URL | Request, init?: RequestInit) => {
+    const tls = (init as { tls?: Record<string, unknown> } | undefined)?.tls
+    return realFetch(input, { ...init, tls: { ...tls, ca: caPem } } as RequestInit)
+  }
+  globalThis.fetch = swapping as typeof fetch
+  try {
+    return await run()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
 
 async function errorFrom(promise: Promise<unknown>): Promise<BankIdError> {
   try {
@@ -106,7 +126,7 @@ describeNetwork('BankID test server (live, mutual TLS)', () => {
   })
 
   test('🔑 the wrong root CA is refused: the PRODUCTION root does not vouch for the test server', async () => {
-    const error = await errorFrom(live(BANKID_TLS_ROOT_CA.production.pem).auth({ endUserIp: END_USER_IP }))
+    const error = await errorFrom(withCaSwappedTo(BANKID_TLS_ROOT_CA.production.pem, () => live().auth({ endUserIp: END_USER_IP })))
     // A refused certificate: never retryable, and named so monitoring can alert.
     expect(error).toMatchObject({ kind: 'transport', retryable: false, message: expect.stringContaining('TLS refused') })
   })

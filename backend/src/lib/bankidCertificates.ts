@@ -12,8 +12,10 @@
 // certificates and do not belong here — BankID verifies its own signatures.
 //
 // The SHA-256 fingerprints are pinned separately and checked by
-// tests/unit/bankid.test.ts against the PEM text, so a pasted root that is
-// off by one character fails a test instead of the first login.
+// tests/unit/bankid.test.ts against the PEM text — by a test, not at
+// runtime — so a pasted root that is off by one character fails a test
+// instead of the first login. BankID publishes the PEMs, not fingerprints;
+// these were computed from the published PEMs.
 // Both are valid until 31 December 2034.
 
 import type { BankIdEnvironment } from './bankid.ts'

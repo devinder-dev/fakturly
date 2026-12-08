@@ -129,6 +129,31 @@ describe('the 30-second lifetime', () => {
     await expectNoSuchOrder(client.collect(order.orderRef))
   })
 
+  test('🔑 the 30 s limit is for STARTING: once the order has reported userSign, time does not fail it', async () => {
+    // 20 collects, 2 s apart (BankID's rhythm): the last one is at 38 s.
+    const time = clock()
+    const client = createStubBankIdClient({ now: time.now, completeAfterCollects: 20 })
+    const order = await client.auth({ endUserIp: '192.0.2.10' })
+    const hints: Array<string | null> = []
+    for (let collect = 1; collect < 20; collect += 1) {
+      const result = await client.collect(order.orderRef)
+      hints.push(result.status === 'pending' ? result.hintCode : `${result.status}!`)
+      time.advance(2_000)
+    }
+    expect(hints).toEqual(['outstandingTransaction', ...Array.from({ length: 18 }, () => 'userSign')])
+    expect(time.now() - START).toBe(38_000)
+    expect((await client.collect(order.orderRef)).status).toBe('complete')
+  })
+
+  test('an order that only ever reported outstandingTransaction still fails after 30 s', async () => {
+    const time = clock()
+    const client = createStubBankIdClient({ now: time.now, completeAfterCollects: 20 })
+    const order = await client.auth({ endUserIp: '192.0.2.10' })
+    expect(await client.collect(order.orderRef)).toMatchObject({ status: 'pending', hintCode: 'outstandingTransaction' })
+    time.advance(30_001)
+    expect(await client.collect(order.orderRef)).toMatchObject({ status: 'failed', hintCode: 'startFailed' })
+  })
+
   test('orderTtlMs can be shortened for tests', async () => {
     const time = clock()
     const client = createStubBankIdClient({ now: time.now, orderTtlMs: 5_000 })
