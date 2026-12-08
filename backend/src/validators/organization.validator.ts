@@ -34,6 +34,16 @@ const requiredText = (missing: string, wrongType: string) => ({
 })
 
 /**
+ * Newlines, tabs, NUL and the other control characters. The name and the
+ * address are printed on every invoice and written into the SIE file's header
+ * (#FNAMN), and from phase 4 into emails; in a line-based format a line break
+ * inside a field starts a record of its own. lib/sie.ts neutralises them as
+ * well — this refuses them at the door, where the admin can still fix them.
+ */
+const CONTROL_CHARACTER = /\p{Cc}/u
+const isSingleLine = (text: string) => !CONTROL_CHARACTER.test(text)
+
+/**
  * Organisationsnummer: ten digits, stored as NNNNNN-NNNN.
  *
  * The check itself is lib/personnummer.ts's, shared with every other Swedish
@@ -88,7 +98,8 @@ export const createOrganizationSchema = z
         .string(requiredText('Ange företagets namn', 'Ogiltigt namn'))
         .trim()
         .min(1, { message: 'Ange företagets namn' })
-        .max(200, { message: 'Namnet får vara högst 200 tecken' }),
+        .max(200, { message: 'Namnet får vara högst 200 tecken' })
+        .refine(isSingleLine, { message: 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken' }),
       orgNumber: orgNumberSchema,
       // Optional: a business below the VAT threshold has none.
       vatNumber: vatNumberSchema.optional(),
@@ -97,7 +108,8 @@ export const createOrganizationSchema = z
         .string(requiredText('Ange företagets adress', 'Ogiltig adress'))
         .trim()
         .min(1, { message: 'Ange företagets adress' })
-        .max(300, { message: 'Adressen får vara högst 300 tecken' }),
+        .max(300, { message: 'Adressen får vara högst 300 tecken' })
+        .refine(isSingleLine, { message: 'Adressen ska stå på en rad, utan radbrytningar eller andra kontrolltecken' }),
       // Where customers' replies to invoice emails go. Type and length are
       // checked here, in Swedish, before the shared emailSchema (whose own
       // type and length messages are Zod's English defaults) ever sees it.

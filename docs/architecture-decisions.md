@@ -1486,6 +1486,32 @@ cross-tenant test suite with a coverage guard (later).
   application, not for the tests. The test callers of the changed services
   were found with grep. A typechecked test config is worth adding on its
   own branch.
+- **Security checkpoint** (security-auditor on the phase-3 diff, Snyk being
+  blocked). No cross-tenant read, no draft leak, no injectable SQL. Fixed:
+  - *SIE line injection.* `#FNAMN` now carries the organization's name, and
+    the SIE writer escaped only quotes: a CR/LF in the name could append a
+    balanced, made-up verification that the importer would book. The writer
+    now turns every control character into a space (SIE allows none in a
+    field), and the organization schema refuses them in the name and the
+    address — the same text goes onto invoices and, in phase 4, into email.
+    Only the operator can set a name today; company settings would have
+    made it reachable.
+  - *Two payment links at once.* Both requests read the same stored link,
+    both stored their own, and the loser's link was expired by no one —
+    payable for 24 hours. The attach is now a compare-and-swap on the link
+    that was read; the loser expires its own session and answers 422, and
+    only the winner expires the link it replaced. Older than this branch.
+  - *The guard now covers customer routes.* Each id route says whether a
+    customer's token reaches it, a test checks that claim against the
+    running app (403 vs 404), and every customer route automatically gets
+    the other-seller test and the draft test.
+  - *The credit-note link is a composite key* (migration
+    `credit_note_same_organization`), like every other link between tenant
+    rows. The code never crossed it; now the database refuses it too.
+  - Accepted: the organization is read from the database when a token is
+    issued, not on every request, so a staff member moved between
+    organizations would keep the old one for up to 15 minutes. Nothing
+    moves staff today; the route that does must revoke their sessions.
 
 **Not safe to deploy on its own:** after phase 3 every read and write is
 scoped, but a second organization's invoices still print the seller from

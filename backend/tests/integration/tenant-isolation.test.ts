@@ -128,21 +128,31 @@ function comparable(res: LightMyRequestResponse) {
 type IdRoute = {
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
   path: string
+  /** What the id names — so the customer tests can pick the right one of B's. */
+  names: 'client' | 'invoice'
   id: () => string
   payload?: unknown
+  /**
+   * Open to a customer's token, not only to staff. Such a route also gets
+   * the customer tests: another seller's id, and a draft. Not trusted —
+   * "the table tells the truth" below checks it against the running app.
+   */
+  customer?: true
 }
 
 const ID_ROUTES: IdRoute[] = [
-  { method: 'GET', path: '/clients/{id}', id: () => customerOfA.id },
-  { method: 'PATCH', path: '/clients/{id}', id: () => customerOfA.id, payload: { name: 'Kapad AB' } },
-  { method: 'GET', path: '/invoices/{id}', id: () => sentOfA },
-  { method: 'GET', path: '/invoices/{id}/pdf', id: () => sentOfA },
-  { method: 'POST', path: '/invoices/{id}/send', id: () => draftOfA },
-  { method: 'POST', path: '/invoices/{id}/payment-link', id: () => sentOfA },
-  { method: 'POST', path: '/invoices/{id}/credit-note', id: () => sentOfA },
-  { method: 'POST', path: '/invoices/{id}/reminder', id: () => sentOfA },
-  { method: 'DELETE', path: '/invoices/{id}', id: () => draftOfA }
+  { method: 'GET', path: '/clients/{id}', names: 'client', id: () => customerOfA.id, customer: true },
+  { method: 'PATCH', path: '/clients/{id}', names: 'client', id: () => customerOfA.id, payload: { name: 'Kapad AB' } },
+  { method: 'GET', path: '/invoices/{id}', names: 'invoice', id: () => sentOfA, customer: true },
+  { method: 'GET', path: '/invoices/{id}/pdf', names: 'invoice', id: () => sentOfA, customer: true },
+  { method: 'POST', path: '/invoices/{id}/send', names: 'invoice', id: () => draftOfA },
+  { method: 'POST', path: '/invoices/{id}/payment-link', names: 'invoice', id: () => sentOfA },
+  { method: 'POST', path: '/invoices/{id}/credit-note', names: 'invoice', id: () => sentOfA },
+  { method: 'POST', path: '/invoices/{id}/reminder', names: 'invoice', id: () => sentOfA },
+  { method: 'DELETE', path: '/invoices/{id}', names: 'invoice', id: () => draftOfA }
 ]
+
+const CUSTOMER_ROUTES = ID_ROUTES.filter((route) => route.customer)
 
 describe('🏢 admin B on admin A\'s ids', () => {
   for (const route of ID_ROUTES) {
@@ -185,7 +195,18 @@ describe('🏢 every scoped write refuses the wrong organization by itself', () 
     ['deleteDraftInvoice', () => invoiceRepository.deleteDraftInvoice(orgB, draftOfA), false],
     ['chargeReminderFee', () => invoiceRepository.chargeReminderFee(orgB, sentOfA, 6_000, now()), null],
     ['markReminderSent', () => invoiceRepository.markReminderSent(orgB, sentOfA, now()), false],
-    ['attachCheckoutSession', () => invoiceRepository.attachCheckoutSession(orgB, sentOfA, 'cs_kapad'), false],
+    [
+      'attachCheckoutSession',
+      // A's real current link, so the organization is the only thing that can make it miss.
+      async () =>
+        invoiceRepository.attachCheckoutSession(
+          orgB,
+          sentOfA,
+          'cs_kapad',
+          (await prisma.invoice.findUniqueOrThrow({ where: { id: sentOfA } })).stripePaymentId
+        ),
+      false
+    ],
     [
       'markPaid',
       () => invoiceRepository.markPaid(orgB, sentOfA, { stripePaymentId: 'pi_kapad', amountOre: 1 }),
@@ -250,6 +271,50 @@ describe('…while A\'s own admin can do every one of those writes', () => {
 })
 
 // ─────────────────────────────────────────────────────────────
+// The database's own refusal
+// ─────────────────────────────────────────────────────────────
+
+describe('🗄️ the database refuses a credit note that credits another organization\'s invoice', () => {
+  // The code never builds such a row; this is the floor under it if a future
+  // path does. Each link between tenant rows is a composite key with
+  // organizationId — this one since the phase-3 security checkpoint.
+  let draftOfB: string
+  let otherDraftOfB: string
+
+  beforeAll(async () => {
+    const clientOfB = (await as(tokenB)('POST', '/clients', {
+      email: `iso-fk-${suffix}@kund.example.se`,
+      name: 'Betas FK-kund'
+    })).json().client.id
+    draftOfB = await createInvoice(tokenB, clientOfB, false)
+    otherDraftOfB = await createInvoice(tokenB, clientOfB, false)
+  })
+
+  const pointAt = (db: Pick<typeof prisma, 'invoice'>, target: string) =>
+    db.invoice.update({ where: { id: draftOfB }, data: { creditsInvoiceId: target } })
+
+  test('pointing B\'s row at A\'s invoice is a foreign-key violation', async () => {
+    const error: unknown = await pointAt(prisma, sentOfA).then(() => null, (e: unknown) => e)
+
+    expect(error).toMatchObject({ code: 'P2003' })
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: draftOfB } })).creditsInvoiceId).toBeNull()
+  })
+
+  test('…while the same link inside B is accepted (rolled back — the refusal is about the organization)', async () => {
+    class RolledBack extends Error {}
+    const outcome = await prisma
+      .$transaction(async (tx) => {
+        await pointAt(tx, otherDraftOfB)
+        throw new RolledBack()
+      })
+      .catch((e: unknown) => e)
+
+    expect(outcome).toBeInstanceOf(RolledBack)
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: draftOfB } })).creditsInvoiceId).toBeNull()
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
 // A customer of A alone
 // ─────────────────────────────────────────────────────────────
 
@@ -273,16 +338,26 @@ describe('🏢 a customer of A alone, on B\'s ids', () => {
     invoiceOfB = await createInvoice(tokenB, clientOfB, true)
   })
 
-  const READS: Array<[string, () => string]> = [
-    ['/clients/{id}', () => clientOfB],
-    ['/invoices/{id}', () => invoiceOfB],
-    ['/invoices/{id}/pdf', () => invoiceOfB]
-  ]
+  test('🔑 the table tells the truth about which id routes a customer reaches', async () => {
+    // A staff-only route turns a customer away (403) before it looks at the
+    // id; a customer route looks, and finds nothing (404). A new customer
+    // route left unmarked in ID_ROUTES would silently skip the tests below
+    // and the draft tests — here it fails instead.
+    const answers = await Promise.all(
+      ID_ROUTES.map(async (route) => {
+        const res = await as(onlyAToken)(route.method, route.path.replace('{id}', NEVER_EXISTED), route.payload)
+        return `${route.method} ${route.path} → ${res.statusCode}`
+      })
+    )
+    expect(answers).toEqual(ID_ROUTES.map((route) => `${route.method} ${route.path} → ${route.customer ? 404 : 403}`))
+  })
 
-  for (const [path, id] of READS) {
-    test(`GET ${path} — 404, identical to an id that never existed`, async () => {
-      const theirs = await as(onlyAToken)('GET', path.replace('{id}', id()))
-      const nobodys = await as(onlyAToken)('GET', path.replace('{id}', NEVER_EXISTED))
+  for (const route of CUSTOMER_ROUTES) {
+    test(`${route.method} ${route.path} — 404, identical to an id that never existed`, async () => {
+      const id = route.names === 'client' ? clientOfB : invoiceOfB
+      const url = (target: string) => route.path.replace('{id}', target)
+      const theirs = await as(onlyAToken)(route.method, url(id), route.payload)
+      const nobodys = await as(onlyAToken)(route.method, url(NEVER_EXISTED), route.payload)
 
       expect(theirs.statusCode).toBe(404)
       expect(comparable(theirs)).toEqual(comparable(nobodys))
@@ -747,10 +822,13 @@ describe('🏢 a customer never sees its seller\'s drafts', () => {
     issued = await createInvoice(tokenA, record.id, true)
   })
 
-  for (const path of ['/invoices/{id}', '/invoices/{id}/pdf']) {
-    test(`GET ${path} on a draft — 404, identical to an id that never existed`, async () => {
-      const theDraft = await as(customerToken)('GET', path.replace('{id}', draft))
-      const nobodys = await as(customerToken)('GET', path.replace('{id}', NEVER_EXISTED))
+  // Every invoice route a customer can reach — the table above decides, and
+  // its truth is checked, so a new one is covered here without a new line.
+  for (const route of CUSTOMER_ROUTES.filter((r) => r.names === 'invoice')) {
+    test(`${route.method} ${route.path} on a draft — 404, identical to an id that never existed`, async () => {
+      const url = (target: string) => route.path.replace('{id}', target)
+      const theDraft = await as(customerToken)(route.method, url(draft), route.payload)
+      const nobodys = await as(customerToken)(route.method, url(NEVER_EXISTED), route.payload)
 
       expect(theDraft.statusCode).toBe(404)
       expect(comparable(theDraft)).toEqual(comparable(nobodys))

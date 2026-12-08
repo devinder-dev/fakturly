@@ -213,6 +213,57 @@ describe('POST /invoices/:id/payment-link', () => {
       await prisma.auditLog.count({ where: { action: 'PAYMENT_LINK_CREATED', resourceId: invoice.id } })
     ).toBe(0)
   })
+
+  test('🏁 two links at once: one is stored, the other is never payable', async () => {
+    // A double-click, or two admins. Both requests read the same stored link
+    // and both ask Stripe for a new one. spyOn runs the whole second request
+    // inside the first one's Stripe call, so the first one stores last.
+    // Unguarded, that store overwrote the second link — which then sat at
+    // Stripe, stored nowhere and expired by no one, payable for 24 hours.
+    const invoice = await makeInvoice()
+    const first = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+    const oldLink: string = first.json().sessionId
+
+    const made: string[] = []
+    let inner: Awaited<ReturnType<ReturnType<typeof asAdmin>>> | undefined
+    const realCreate = stripe.createCheckoutSession
+    const create = spyOn(stripe, 'createCheckoutSession').mockImplementation(async (params) => {
+      if (create.mock.calls.length === 1) {
+        inner = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+      }
+      const session = await realCreate(params)
+      made.push(session.id)
+      return session
+    })
+    const expire = spyOn(stripe, 'expireCheckoutSession')
+
+    let outer
+    let expired: string[]
+    try {
+      outer = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+      // Read before mockRestore, which clears the recorded calls.
+      expired = expire.mock.calls.map(([id]) => id)
+    } finally {
+      create.mockRestore()
+      expire.mockRestore()
+    }
+
+    // The inner request finished first, so its session is made[0].
+    const [winner, loser] = made
+    expect(inner!.statusCode).toBe(201)
+    expect(inner!.json().sessionId).toBe(winner)
+    expect(outer.statusCode).toBe(422)
+
+    const after = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+    expect(after.stripePaymentId).toBe(winner)
+
+    expect(expired).toContain(loser) // the link that lost dies at once
+    expect(expired).toContain(oldLink) // the link that was replaced dies
+    expect(expired).not.toContain(winner) // the stored link stays payable
+    expect(
+      await prisma.auditLog.count({ where: { action: 'PAYMENT_LINK_CREATED', resourceId: invoice.id } })
+    ).toBe(2)
+  })
 })
 
 describe('🔒 webhook signature verification', () => {

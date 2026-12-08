@@ -67,9 +67,20 @@ export function sieAmount(ore: number): string {
   return `${sign}${Math.floor(absolute / 100)}.${String(absolute % 100).padStart(2, '0')}`
 }
 
-/** Quotes a text field. SIE uses double quotes; an embedded quote is escaped with a backslash. */
+/**
+ * Quotes a text field. SIE uses double quotes; an embedded quote is escaped
+ * with a backslash.
+ *
+ * Control characters become a space first. SIE is line-based: a CR or LF
+ * inside a field would end the line, and whatever followed would be read as
+ * records of its own — a whole forged #VER, balanced, that is not in the
+ * ledger. Escaping the quote does not stop that, because SIE also accepts
+ * unquoted fields. The specification does not allow control characters in a
+ * field, so nothing legitimate is lost.
+ */
 function quote(text: string): string {
-  return `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  const oneLine = text.replace(/\p{Cc}/gu, ' ')
+  return `"${oneLine.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 }
 
 /**

@@ -83,24 +83,29 @@ export async function createPaymentLink(
     cancelUrl: `${env.FRONTEND_URL}/invoices/${invoice.id}?payment=cancelled`
   })
 
-  // Any earlier checkout link for this invoice stops working. Without this,
-  // two links stay payable for 24 hours and a customer who opens both pays
-  // twice — the second payment then lands as "unapplied" below.
-  if (invoice.stripePaymentId?.startsWith('cs_')) {
-    await expireCheckoutSession(invoice.stripePaymentId)
-  }
-
+  // Stored only if the invoice still holds the link read above (see the
+  // repository: a compare-and-swap).
   const attached = await invoiceRepository.attachCheckoutSession(
     actor.organizationId,
     invoice.id,
-    session.id
+    session.id,
+    invoice.stripePaymentId
   )
   if (!attached) {
-    // Paid or credited between the checks above and now (the write guards
-    // on SENT/OVERDUE). The link we just made must never be payable: a
-    // second payment for a settled invoice is money we would have to refund.
+    // Lost a race: paid or credited since the checks above, or another
+    // request stored its link first. Either way the link made here must
+    // never be payable — a second payment is money we would have to refund.
+    // One message for both: trying again gives the precise answer.
     await expireCheckoutSession(session.id)
-    throw new BusinessRuleError('Fakturan kan inte längre betalas')
+    throw new BusinessRuleError('Fakturan ändrades medan länken skapades. Försök igen.')
+  }
+
+  // Ours is stored, so the link it replaced stops working. Without this,
+  // two links stay payable for 24 hours and a customer who opens both pays
+  // twice — the second payment then lands as "unapplied" below. Only the
+  // request that won the swap expires it, and only after winning.
+  if (invoice.stripePaymentId?.startsWith('cs_')) {
+    await expireCheckoutSession(invoice.stripePaymentId)
   }
 
   await record({

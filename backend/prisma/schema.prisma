@@ -164,7 +164,7 @@ model Invoice {
   type InvoiceType @default(INVOICE)
 
   creditsInvoiceId String?
-  creditsInvoice   Invoice?  @relation("CreditNote", fields: [creditsInvoiceId], references: [id])
+  creditsInvoice   Invoice?  @relation("CreditNote", fields: [creditsInvoiceId, organizationId], references: [id, organizationId], onUpdate: Restrict)
   creditNotes      Invoice[] @relation("CreditNote")
 
   // Three totals, all in öre, all derived from the line items.

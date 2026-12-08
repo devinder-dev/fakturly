@@ -137,6 +137,23 @@ describe('the rest of the organization', () => {
   ])('rejects a bad %s', (_field, override) => {
     expect(createOrganizationSchema.safeParse({ ...base, ...override }).success).toBe(false)
   })
+
+  test.each([
+    ['name', 'Exempel AB\r\n#VER "A" 999 20261231 "Påhittad"', 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken'],
+    ['name', 'Exempel\tAB', 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken'],
+    ['address', 'Storgatan 1\n111 22 Stockholm', 'Adressen ska stå på en rad, utan radbrytningar eller andra kontrolltecken']
+  ])('🔒 the %s refuses a line break or other control character', (field, value, message) => {
+    // Written into the SIE header and onto every invoice: a line break
+    // inside it would start a line of its own (lib/sie.ts neutralises it
+    // too; this tells the admin while they can still fix it).
+    const result = createOrganizationSchema.safeParse({ ...base, [field]: value })
+    expect(result.success).toBe(false)
+    expect(result.error!.issues.map((issue) => issue.message)).toEqual([message])
+  })
+
+  test('a line break at either end is only whitespace, and is trimmed', () => {
+    expect(createOrganizationSchema.parse({ ...base, name: '\nExempel AB\r\n' }).name).toBe('Exempel AB')
+  })
 })
 
 describe('🇸🇪 every message is Swedish — no check falls back to Zod\'s English default', () => {

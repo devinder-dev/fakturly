@@ -431,21 +431,36 @@ export async function markPaidWithin(
 }
 
 /**
- * Stores the Stripe checkout session id on a payable invoice. False when no
- * invoice matched: another organization's, or one that stopped being payable
- * since the caller looked — paid or credited a moment ago.
+ * Stores the Stripe checkout session id on a payable invoice — a
+ * compare-and-swap: only while the column still holds `replacing`, the value
+ * the caller read. False when no invoice matched: another organization's,
+ * one that stopped being payable since the caller looked (paid or credited a
+ * moment ago), or one whose link someone else replaced in the meantime.
  *
  * The status is in the WHERE because the column is shared: markPaid writes
  * the PAYMENT's id into it. Without the guard, a link created just as the
  * old one was paid would overwrite the only reference to that payment.
+ *
+ * `replacing` is in the WHERE because two requests at once (a double-click,
+ * two admins) both read the same old link. Without it both writes succeed,
+ * the later one wins, and the other request's link is stored nowhere and
+ * expired by no one — payable for 24 hours beside the real one.
  */
 export async function attachCheckoutSession(
   organizationId: string,
   id: string,
-  sessionId: string
+  sessionId: string,
+  replacing: string | null
 ): Promise<boolean> {
   const updated = await prisma.invoice.updateMany({
-    where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
+    where: {
+      id,
+      organizationId,
+      type: 'INVOICE',
+      status: { in: ['SENT', 'OVERDUE'] },
+      // null here means IS NULL in SQL: "still no link at all".
+      stripePaymentId: replacing
+    },
     data: { stripePaymentId: sessionId }
   })
   return updated.count > 0
