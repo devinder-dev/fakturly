@@ -1512,6 +1512,31 @@ cross-tenant test suite with a coverage guard (later).
     issued, not on every request, so a staff member moved between
     organizations would keep the old one for up to 15 minutes. Nothing
     moves staff today; the route that does must revoke their sessions.
+- **Round-6 review** (one medium, four low; fixed before phase 4):
+  - *A failed Stripe expiry is no longer silent.* `expireCheckoutSession`
+    reports `expired` / `paid` / `failed` (Stripe expires only an open
+    session, so a refusal is checked against the session's status). A
+    failure writes `PAYMENT_LINK_EXPIRE_FAILED` (resource `CheckoutSession`,
+    the session id, under the organization) and goes to the error log and
+    Sentry, so the link can be expired by hand. If the replaced link was paid
+    in the gap — Stripe says `paid`, or the webhook already marked the
+    invoice — the new link is expired and the request answers 422. Deferred
+    to wave 2 (Payments v2): a BullMQ job that retries a failed expiry.
+  - *The compare-and-swap also compares the amount:* the late fee and
+    reminder fee read at the start are in the WHERE, so a fee committed in
+    between makes the store lose (422, try again) instead of storing a link
+    for less than is owed.
+  - *The guard checks every route for customers,* not only id routes: each
+    table entry carries a required `customer` flag, checked against the app,
+    and every customer route without an id gets a generated test (another
+    seller's business and a draft leave its answer unchanged).
+  - The index under the new composite key (`creditsInvoiceId,
+    organizationId`) goes into phase 4's migration; the applied migration is
+    not edited. Its rollback and lock are in docs/deployment.md.
+  - *A sole trader cannot be a tenant.* An enskild firma's number is the
+    owner's personnummer, and the organisationsnummer check requires a third
+    digit ≥ 2, so it is refused. Allowing it later must follow ADR 58's rules
+    for personnummer (stored keyed-hashed for lookup, never logged or shown).
 
 **Not safe to deploy on its own:** after phase 3 every read and write is
 scoped, but a second organization's invoices still print the seller from

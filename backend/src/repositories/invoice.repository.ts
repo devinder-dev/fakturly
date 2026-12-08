@@ -430,27 +430,42 @@ export async function markPaidWithin(
   }
 }
 
+/** What the caller read before asking Stripe for a link — see attachCheckoutSession. */
+export type CheckoutBasis = {
+  /** The link (or payment id) stored at the time. */
+  stripePaymentId: string | null
+  /** The two parts of the amount that can change after sending. */
+  lateFeeOre: number
+  reminderFeeOre: number
+}
+
 /**
  * Stores the Stripe checkout session id on a payable invoice — a
- * compare-and-swap: only while the column still holds `replacing`, the value
- * the caller read. False when no invoice matched: another organization's,
- * one that stopped being payable since the caller looked (paid or credited a
- * moment ago), or one whose link someone else replaced in the meantime.
+ * compare-and-swap: only while the invoice still looks as `basis` says the
+ * caller read it. False when no invoice matched: another organization's, one
+ * that stopped being payable since the caller looked (paid or credited a
+ * moment ago), one whose link someone else replaced, or one whose amount
+ * changed — a late fee or reminder fee committed after the read.
  *
  * The status is in the WHERE because the column is shared: markPaid writes
  * the PAYMENT's id into it. Without the guard, a link created just as the
  * old one was paid would overwrite the only reference to that payment.
  *
- * `replacing` is in the WHERE because two requests at once (a double-click,
- * two admins) both read the same old link. Without it both writes succeed,
- * the later one wins, and the other request's link is stored nowhere and
- * expired by no one — payable for 24 hours beside the real one.
+ * The stored link is in the WHERE because two requests at once (a
+ * double-click, two admins) both read the same old link. Without it both
+ * writes succeed, the later one wins, and the other request's link is stored
+ * nowhere and expired by no one — payable for 24 hours beside the real one.
+ *
+ * The fees are in the WHERE because the link's amount was computed from them.
+ * A reminder fee charged between the read and this write would leave a link
+ * for less than is owed — the customer pays it in good faith, and the
+ * invoice is still not settled.
  */
 export async function attachCheckoutSession(
   organizationId: string,
   id: string,
   sessionId: string,
-  replacing: string | null
+  basis: CheckoutBasis
 ): Promise<boolean> {
   const updated = await prisma.invoice.updateMany({
     where: {
@@ -459,7 +474,9 @@ export async function attachCheckoutSession(
       type: 'INVOICE',
       status: { in: ['SENT', 'OVERDUE'] },
       // null here means IS NULL in SQL: "still no link at all".
-      stripePaymentId: replacing
+      stripePaymentId: basis.stripePaymentId,
+      lateFeeOre: basis.lateFeeOre,
+      reminderFeeOre: basis.reminderFeeOre
     },
     data: { stripePaymentId: sessionId }
   })

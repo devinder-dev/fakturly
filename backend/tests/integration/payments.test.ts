@@ -22,6 +22,7 @@ import {
 import { signStubPayload } from '../../src/lib/stripe.ts'
 import * as stripe from '../../src/lib/stripe.ts'
 import * as invoiceRepository from '../../src/repositories/invoice.repository.ts'
+import * as sentry from '../../src/lib/sentry.ts'
 import { VatRate } from '../../src/lib/money.ts'
 
 let app: FastifyInstance
@@ -263,6 +264,150 @@ describe('POST /invoices/:id/payment-link', () => {
     expect(
       await prisma.auditLog.count({ where: { action: 'PAYMENT_LINK_CREATED', resourceId: invoice.id } })
     ).toBe(2)
+  })
+})
+
+describe('🏁 a link that should die, and the money around it (round 6)', () => {
+  /** Runs `body` with expireCheckoutSession answering through `answer`, and Sentry and console.error watched. */
+  async function withExpiry(
+    answer: (sessionId: string) => Promise<stripe.ExpireOutcome>,
+    body: (spies: { expire: ReturnType<typeof spyOn>; capture: ReturnType<typeof spyOn> }) => Promise<void>
+  ) {
+    const expire = spyOn(stripe, 'expireCheckoutSession').mockImplementation(answer)
+    const capture = spyOn(sentry, 'captureException')
+    const quiet = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await body({ expire, capture })
+    } finally {
+      expire.mockRestore()
+      capture.mockRestore()
+      quiet.mockRestore()
+    }
+  }
+
+  const expireFailedRows = (sessionId: string) =>
+    prisma.auditLog.findMany({ where: { action: 'PAYMENT_LINK_EXPIRE_FAILED', resourceId: sessionId } })
+
+  test('🔒 the replaced link could not be expired: the new link stands, and the old one is reported', async () => {
+    const invoice = await makeInvoice()
+    const oldLink: string = (await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)).json().sessionId
+
+    await withExpiry(
+      async () => 'failed',
+      async ({ capture }) => {
+        const res = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+        expect(res.statusCode).toBe(201)
+        // Sentry is told, with the session in the tags — not a log line nobody reads.
+        expect(capture).toHaveBeenCalledWith(expect.any(Error), { sessionId: oldLink })
+      }
+    )
+
+    // The admin's audit view shows it, under the organization, with the
+    // session id to expire by hand.
+    const rows = await expireFailedRows(oldLink)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ organizationId, userId: adminId, resource: 'CheckoutSession' })
+  })
+
+  test('🔒 a link that lost the race could not be expired either: still 422, and it is reported', async () => {
+    const invoice = await makeInvoice()
+    const realAttach = invoiceRepository.attachCheckoutSession
+    const attach = spyOn(invoiceRepository, 'attachCheckoutSession').mockImplementation(async (...args) => {
+      await invoiceRepository.markPaid(organizationId, invoice.id, { stripePaymentId: `pi_lost_${suffix}`, amountOre: invoice.grossTotalOre })
+      return realAttach(...args)
+    })
+
+    let losing = ''
+    try {
+      await withExpiry(
+        async () => 'failed',
+        async () => {
+          expect((await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)).statusCode).toBe(422)
+          losing = attach.mock.calls[0]![2]
+        }
+      )
+    } finally {
+      attach.mockRestore()
+    }
+
+    expect(await expireFailedRows(losing)).toHaveLength(1)
+  })
+
+  test('🏁 the old link was paid after our read, and the webhook already landed: 422, the new link dies', async () => {
+    const invoice = await makeInvoice()
+    const oldLink: string = (await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)).json().sessionId
+    const paymentId = `pi_old_link_${suffix}`
+
+    await withExpiry(
+      async (sessionId) => {
+        if (sessionId === oldLink) {
+          // The customer paid through the old link a moment ago; its webhook
+          // is processed now. Stripe then refuses the expiry — but say
+          // 'expired' here, so only the re-read can catch it.
+          await invoiceRepository.markPaid(organizationId, invoice.id, { stripePaymentId: paymentId, amountOre: invoice.grossTotalOre })
+        }
+        return 'expired'
+      },
+      async ({ expire }) => {
+        const res = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+        expect(res.statusCode).toBe(422)
+        const newLink = expire.mock.calls.map(([id]) => id).find((id) => id !== oldLink)
+        expect(newLink).toBeDefined()
+      }
+    )
+
+    const after = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+    expect(after.status).toBe('PAID')
+    expect(after.stripePaymentId).toBe(paymentId)
+  })
+
+  test('🏁 Stripe says the old link was paid, before its webhook arrives: 422, the new link dies', async () => {
+    const invoice = await makeInvoice()
+    const oldLink: string = (await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)).json().sessionId
+
+    await withExpiry(
+      async (sessionId) => (sessionId === oldLink ? 'paid' : 'expired'),
+      async ({ expire }) => {
+        const res = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+        expect(res.statusCode).toBe(422)
+        // Two expiries: the old link, then the one this request had just stored.
+        const expired = expire.mock.calls.map(([id]) => id)
+        expect(expired).toHaveLength(2)
+        expect(expired[0]).toBe(oldLink)
+        const stored = (await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).stripePaymentId
+        expect(expired[1]).toBe(stored)
+      }
+    )
+    expect(
+      await prisma.auditLog.count({ where: { action: 'PAYMENT_LINK_CREATED', resourceId: invoice.id } })
+    ).toBe(1)
+  })
+
+  test('🏁 a reminder fee lands between the read and the store: 422, no link stored, the new one dies', async () => {
+    // The link's amount was computed from the fees read at the start. A fee
+    // committed before the store would leave a link for less than is owed.
+    const invoice = await makeInvoice()
+    const realAttach = invoiceRepository.attachCheckoutSession
+    const attach = spyOn(invoiceRepository, 'attachCheckoutSession').mockImplementation(async (...args) => {
+      await invoiceRepository.chargeReminderFee(organizationId, invoice.id, 6_000, new Date())
+      return realAttach(...args)
+    })
+    const expire = spyOn(stripe, 'expireCheckoutSession')
+
+    try {
+      expect((await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)).statusCode).toBe(422)
+      expect(expire).toHaveBeenCalledWith(attach.mock.calls[0]![2])
+    } finally {
+      attach.mockRestore()
+      expire.mockRestore()
+    }
+
+    const after = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+    expect(after.reminderFeeOre).toBe(6_000)
+    expect(after.stripePaymentId).toBeNull()
+
+    // Trying again makes a link for the new amount.
+    expect((await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)).statusCode).toBe(201)
   })
 })
 

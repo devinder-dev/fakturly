@@ -114,10 +114,11 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries three migrations, applied on boot in order:
-`20261004091156_organizations`, `20261004135825_tenant_scoped_data` and
-`20261015092148_password_set_at`. **The previous release cannot write to the
-result.** The container runs
+The release carries four migrations, applied on boot in order:
+`20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
+`20261015092148_password_set_at` and
+`20261208140000_credit_note_same_organization`. **The previous release cannot
+write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
 during a rolling deploy, after a failed boot (the new code fails after
@@ -180,6 +181,33 @@ ALTER TABLE "User" ALTER COLUMN "organizationId" SET NOT NULL;
 
 This applies to the demo too: a reseed restores data, not constraints, and a
 reseed run from the *old* release creates users without an organization again.
+
+**`20261208140000_credit_note_same_organization`** replaces the credit
+note's link to the invoice it cancels with a composite key that includes
+the organization.
+
+- **It briefly blocks writes to `Invoice`.** `ADD CONSTRAINT … FOREIGN KEY`
+  checks every existing row while it holds a lock that stops inserts,
+  updates and deletes on the table (reads carry on). At demo size that is
+  milliseconds. On a large table it would be split in two: `ADD CONSTRAINT …
+  NOT VALID`, then `VALIDATE CONSTRAINT` as a later step, which holds a lock
+  that lets writes through.
+- **Rolling back this one alone** is plain SQL, shipped as a *new* migration.
+  Never edit the applied file: Prisma records its checksum and refuses a
+  changed one. The new migration recreates the plain key exactly as it was:
+
+  ```sql
+  ALTER TABLE "Invoice" DROP CONSTRAINT "Invoice_creditsInvoiceId_organizationId_fkey";
+  ALTER TABLE "Invoice" ADD CONSTRAINT "Invoice_creditsInvoiceId_fkey"
+    FOREIGN KEY ("creditsInvoiceId") REFERENCES "Invoice"("id")
+    ON DELETE SET NULL ON UPDATE CASCADE;
+  ```
+
+  In the same change, put the relation in `schema.prisma` back to
+  `fields: [creditsInvoiceId], references: [id]`, or the next `prisma migrate
+  dev` would recreate the composite key. No data changes either way: every
+  existing credit note already points inside its own organization, which is
+  why the constraint could be added at all.
 
 ## 3. Frontend — Vercel
 

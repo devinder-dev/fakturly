@@ -6,9 +6,11 @@
 import {
   createCheckoutSession,
   expireCheckoutSession,
+  type ExpireOutcome,
   type StripeEvent,
   isStripeConfigured
 } from '../lib/stripe.ts'
+import { captureException } from '../lib/sentry.ts'
 import * as invoiceRepository from '../repositories/invoice.repository.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
 import * as webhookEventRepository from '../repositories/webhookEvent.repository.ts'
@@ -83,29 +85,41 @@ export async function createPaymentLink(
     cancelUrl: `${env.FRONTEND_URL}/invoices/${invoice.id}?payment=cancelled`
   })
 
-  // Stored only if the invoice still holds the link read above (see the
-  // repository: a compare-and-swap).
-  const attached = await invoiceRepository.attachCheckoutSession(
-    actor.organizationId,
-    invoice.id,
-    session.id,
-    invoice.stripePaymentId
-  )
+  // Stored only if the invoice still looks as it did when the amount was
+  // computed: same stored link, same fees (see the repository: a
+  // compare-and-swap).
+  const attached = await invoiceRepository.attachCheckoutSession(actor.organizationId, invoice.id, session.id, {
+    stripePaymentId: invoice.stripePaymentId,
+    lateFeeOre: invoice.lateFeeOre,
+    reminderFeeOre: invoice.reminderFeeOre
+  })
   if (!attached) {
-    // Lost a race: paid or credited since the checks above, or another
-    // request stored its link first. Either way the link made here must
-    // never be payable — a second payment is money we would have to refund.
-    // One message for both: trying again gives the precise answer.
-    await expireCheckoutSession(session.id)
-    throw new BusinessRuleError('Fakturan ändrades medan länken skapades. Försök igen.')
+    // Lost a race: paid or credited since the checks above, another request
+    // stored its link first, or a fee changed the amount. Either way the
+    // link made here must never be payable — a second payment is money we
+    // would have to refund. One message for all: trying again gives the
+    // precise answer.
+    await expireOrReport(session.id, actor, context)
+    throw changedMeanwhile()
   }
 
   // Ours is stored, so the link it replaced stops working. Without this,
   // two links stay payable for 24 hours and a customer who opens both pays
   // twice — the second payment then lands as "unapplied" below. Only the
   // request that won the swap expires it, and only after winning.
+  let replaced: ExpireOutcome = 'expired'
   if (invoice.stripePaymentId?.startsWith('cs_')) {
-    await expireCheckoutSession(invoice.stripePaymentId)
+    replaced = await expireOrReport(invoice.stripePaymentId, actor, context)
+  }
+
+  // The old link could have been paid in the gap between our read and its
+  // expiry. Stripe says so directly ('paid' — even before the webhook lands),
+  // or the webhook has already marked the invoice. Either way it is settled,
+  // and the link just stored must not take a second payment.
+  const now = await invoiceRepository.findInvoiceById(actor.organizationId, invoice.id)
+  if (replaced === 'paid' || !now || (now.status !== 'SENT' && now.status !== 'OVERDUE')) {
+    await expireOrReport(session.id, actor, context)
+    throw changedMeanwhile()
   }
 
   await record({
@@ -119,6 +133,33 @@ export async function createPaymentLink(
   })
 
   return { url: session.url, sessionId: session.id }
+}
+
+const changedMeanwhile = () => new BusinessRuleError('Fakturan ändrades medan länken skapades. Försök igen.')
+
+/**
+ * Expires a session, and makes a failure impossible to miss. A link that
+ * should be dead but may still take money needs a person: the audit row,
+ * filed under the organization, is what its admin sees; the error goes to
+ * the logs and to Sentry for the operator. Retrying by itself (a BullMQ
+ * job) is wave 2's Payments v2 — see ADR 56.
+ */
+async function expireOrReport(sessionId: string, actor: Actor, context: RequestContext): Promise<ExpireOutcome> {
+  const outcome = await expireCheckoutSession(sessionId)
+  if (outcome === 'failed') {
+    console.error('[payments] a checkout link may still be payable — expire it by hand', { sessionId })
+    captureException(new Error('Checkout session could not be expired'), { sessionId })
+    await record({
+      action: AuditAction.PAYMENT_LINK_EXPIRE_FAILED,
+      resource: AuditResource.CHECKOUT_SESSION,
+      resourceId: sessionId,
+      userId: actor.userId,
+      organizationId: actor.organizationId,
+      ipAddress: context.ip,
+      userAgent: context.userAgent
+    })
+  }
+  return outcome
 }
 
 // ─────────────────────────────────────────────────────────────

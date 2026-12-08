@@ -46,6 +46,9 @@ export const AuditAction = {
   INVOICE_SENT: 'INVOICE_SENT',
   INVOICE_DELETED: 'INVOICE_DELETED',
   PAYMENT_LINK_CREATED: 'PAYMENT_LINK_CREATED',
+  /** A link that should be dead may still be payable. resourceId is the
+   *  Stripe session — expire it by hand in the Stripe dashboard. */
+  PAYMENT_LINK_EXPIRE_FAILED: 'PAYMENT_LINK_EXPIRE_FAILED',
   /** No acting user — Stripe told us, not a person. */
   PAYMENT_RECEIVED: 'PAYMENT_RECEIVED',
   /** Money arrived for an invoice that was not open. Needs a human and a refund. */
@@ -69,6 +72,8 @@ export const AuditResource = {
   CLIENT: 'Client',
   REFRESH_TOKEN: 'RefreshToken',
   INVOICE: 'Invoice',
+  /** A Stripe checkout session; resourceId is its cs_… id. */
+  CHECKOUT_SESSION: 'CheckoutSession',
   ORGANIZATION: 'Organization'
 } as const
 

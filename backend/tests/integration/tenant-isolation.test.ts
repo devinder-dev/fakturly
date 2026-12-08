@@ -133,23 +133,24 @@ type IdRoute = {
   id: () => string
   payload?: unknown
   /**
-   * Open to a customer's token, not only to staff. Such a route also gets
-   * the customer tests: another seller's id, and a draft. Not trusted —
-   * "the table tells the truth" below checks it against the running app.
+   * Whether a customer's token gets through, not only staff's. Required in
+   * every table, so each entry had to decide. A customer route also gets the
+   * customer tests: another seller's id, and a draft. Not trusted — the
+   * guard at the end checks every flag against the running app.
    */
-  customer?: true
+  customer: boolean
 }
 
 const ID_ROUTES: IdRoute[] = [
   { method: 'GET', path: '/clients/{id}', names: 'client', id: () => customerOfA.id, customer: true },
-  { method: 'PATCH', path: '/clients/{id}', names: 'client', id: () => customerOfA.id, payload: { name: 'Kapad AB' } },
+  { method: 'PATCH', path: '/clients/{id}', names: 'client', id: () => customerOfA.id, payload: { name: 'Kapad AB' }, customer: false },
   { method: 'GET', path: '/invoices/{id}', names: 'invoice', id: () => sentOfA, customer: true },
   { method: 'GET', path: '/invoices/{id}/pdf', names: 'invoice', id: () => sentOfA, customer: true },
-  { method: 'POST', path: '/invoices/{id}/send', names: 'invoice', id: () => draftOfA },
-  { method: 'POST', path: '/invoices/{id}/payment-link', names: 'invoice', id: () => sentOfA },
-  { method: 'POST', path: '/invoices/{id}/credit-note', names: 'invoice', id: () => sentOfA },
-  { method: 'POST', path: '/invoices/{id}/reminder', names: 'invoice', id: () => sentOfA },
-  { method: 'DELETE', path: '/invoices/{id}', names: 'invoice', id: () => draftOfA }
+  { method: 'POST', path: '/invoices/{id}/send', names: 'invoice', id: () => draftOfA, customer: false },
+  { method: 'POST', path: '/invoices/{id}/payment-link', names: 'invoice', id: () => sentOfA, customer: false },
+  { method: 'POST', path: '/invoices/{id}/credit-note', names: 'invoice', id: () => sentOfA, customer: false },
+  { method: 'POST', path: '/invoices/{id}/reminder', names: 'invoice', id: () => sentOfA, customer: false },
+  { method: 'DELETE', path: '/invoices/{id}', names: 'invoice', id: () => draftOfA, customer: false }
 ]
 
 const CUSTOMER_ROUTES = ID_ROUTES.filter((route) => route.customer)
@@ -197,13 +198,16 @@ describe('🏢 every scoped write refuses the wrong organization by itself', () 
     ['markReminderSent', () => invoiceRepository.markReminderSent(orgB, sentOfA, now()), false],
     [
       'attachCheckoutSession',
-      // A's real current link, so the organization is the only thing that can make it miss.
+      // A's real current link and fees, so the organization is the only thing that can make it miss.
       async () =>
         invoiceRepository.attachCheckoutSession(
           orgB,
           sentOfA,
           'cs_kapad',
-          (await prisma.invoice.findUniqueOrThrow({ where: { id: sentOfA } })).stripePaymentId
+          await prisma.invoice.findUniqueOrThrow({
+            where: { id: sentOfA },
+            select: { stripePaymentId: true, lateFeeOre: true, reminderFeeOre: true }
+          })
         ),
       false
     ],
@@ -336,20 +340,6 @@ describe('🏢 a customer of A alone, on B\'s ids', () => {
       name: 'Betas kund'
     })).json().client.id
     invoiceOfB = await createInvoice(tokenB, clientOfB, true)
-  })
-
-  test('🔑 the table tells the truth about which id routes a customer reaches', async () => {
-    // A staff-only route turns a customer away (403) before it looks at the
-    // id; a customer route looks, and finds nothing (404). A new customer
-    // route left unmarked in ID_ROUTES would silently skip the tests below
-    // and the draft tests — here it fails instead.
-    const answers = await Promise.all(
-      ID_ROUTES.map(async (route) => {
-        const res = await as(onlyAToken)(route.method, route.path.replace('{id}', NEVER_EXISTED), route.payload)
-        return `${route.method} ${route.path} → ${res.statusCode}`
-      })
-    )
-    expect(answers).toEqual(ID_ROUTES.map((route) => `${route.method} ${route.path} → ${route.customer ? 404 : 403}`))
   })
 
   for (const route of CUSTOMER_ROUTES) {
@@ -621,27 +611,32 @@ type AggregateRoute = {
   url: string
   /** What is compared: the answer, minus anything stamped per request. */
   view: (res: LightMyRequestResponse) => unknown
+  /** See IdRoute.customer. */
+  customer: boolean
 }
 
 const AGGREGATES: AggregateRoute[] = [
-  { path: '/dashboard', url: '/dashboard', view: (res) => res.json().dashboard },
+  { path: '/dashboard', url: '/dashboard', view: (res) => res.json().dashboard, customer: false },
   {
     path: '/reports/aging',
     url: '/reports/aging?asOf=2027-06-30T00:00:00.000Z',
-    view: (res) => res.json().report
+    view: (res) => res.json().report,
+    customer: false
   },
   {
     path: '/reports/vat',
     url: `/reports/vat?from=${YEAR}-01-01T00:00:00.000Z&to=${YEAR + 1}-01-01T00:00:00.000Z`,
-    view: (res) => res.json().report
+    view: (res) => res.json().report,
+    customer: false
   },
   {
     path: '/reports/sie',
     url: `/reports/sie?year=${YEAR}`,
     // #GEN is the generation date — the one line that may differ by itself.
-    view: (res) => res.rawPayload.toString('latin1').replace(/^#GEN .*$/m, '')
+    view: (res) => res.rawPayload.toString('latin1').replace(/^#GEN .*$/m, ''),
+    customer: false
   },
-  { path: '/audit-log', url: '/audit-log?limit=100', view: (res) => res.json() }
+  { path: '/audit-log', url: '/audit-log?limit=100', view: (res) => res.json(), customer: false }
 ]
 
 /**
@@ -863,29 +858,40 @@ describe('🏢 a customer never sees its seller\'s drafts', () => {
 // data. A new route fails CI here until someone writes its isolation test
 // — or writes down, for a reviewer to judge, why it needs none.
 
+/**
+ * An entry in the two hand-written tables. `customer` as in IdRoute: required,
+ * so every entry had to decide, and checked against the app by the guard.
+ */
+type Listed = { why: string; customer: boolean }
+
 /** Covered by a named test in this file rather than by one of the tables. */
-const COVERED_BY_NAMED_TESTS: Record<string, string> = {
-  'GET /invoices': "lists contain only the caller's organization",
-  'GET /clients': "lists contain only the caller's organization",
-  'POST /invoices': "POST /invoices with A's client id",
-  'POST /clients': "B adding A's customer looks exactly like adding a brand-new one",
-  'GET /clients/me': 'a customer who buys from both A and B — both records, nothing else'
+const COVERED_BY_NAMED_TESTS: Record<string, Listed> = {
+  'GET /invoices': { why: "lists contain only the caller's organization; a customer never sees a draft", customer: true },
+  'GET /clients': { why: "lists contain only the caller's organization", customer: false },
+  'POST /invoices': { why: "POST /invoices with A's client id", customer: false },
+  'POST /clients': { why: "B adding A's customer looks exactly like adding a brand-new one", customer: false },
+  'GET /clients/me': { why: 'a customer who buys from both A and B — both records, nothing else', customer: true }
 }
 
-/** Routes that hold no tenant data, or answer only about the caller. */
-const NOT_TENANT_DATA: Record<string, string> = {
-  'GET /health': 'liveness: no data at all',
-  'GET /health/ready': 'readiness: pings the database, returns no rows',
-  'POST /auth/login': 'proves who the caller is; the org claim is read from the DB (auth.test.ts)',
-  'POST /auth/refresh': "the caller's own session; org re-read from the DB (auth.test.ts)",
-  'POST /auth/logout': "revokes the caller's own session",
-  'POST /auth/set-password': 'redeems a token the caller holds; no organization is involved',
-  'GET /auth/me': "the caller's own profile",
-  'GET /docs': 'the static API reference',
-  'GET /docs/openapi.json': 'the static API reference',
-  'POST /webhooks/stripe':
-    'deliberately cross-tenant: learns the org from the invoice and refuses a session from another (payments.test.ts)',
-  'GET /demo': 'DEMO_MODE only: the public demo logins'
+/**
+ * Routes that hold no tenant data, or answer only about the caller. A public
+ * route is `customer: true` too — nobody is turned away from it.
+ */
+const NOT_TENANT_DATA: Record<string, Listed> = {
+  'GET /health': { why: 'liveness: no data at all', customer: true },
+  'GET /health/ready': { why: 'readiness: pings the database, returns no rows', customer: true },
+  'POST /auth/login': { why: 'proves who the caller is; the org claim is read from the DB (auth.test.ts)', customer: true },
+  'POST /auth/refresh': { why: "the caller's own session; org re-read from the DB (auth.test.ts)", customer: true },
+  'POST /auth/logout': { why: "revokes the caller's own session", customer: true },
+  'POST /auth/set-password': { why: 'redeems a token the caller holds; no organization is involved', customer: true },
+  'GET /auth/me': { why: "the caller's own profile", customer: true },
+  'GET /docs': { why: 'the static API reference', customer: true },
+  'GET /docs/openapi.json': { why: 'the static API reference', customer: true },
+  'POST /webhooks/stripe': {
+    why: 'deliberately cross-tenant: learns the org from the invoice and refuses a session from another (payments.test.ts)',
+    customer: true
+  },
+  'GET /demo': { why: 'DEMO_MODE only: the public demo logins', customer: true }
 }
 
 /** Registered only under a flag, so may be absent from the test app. */
@@ -905,6 +911,27 @@ function unguarded(routes: Set<string>): string[] {
   return [...routes].filter((route) => !known.has(route)).sort()
 }
 
+/** Every table's customer flag, by "METHOD /path". */
+function customerFlags(): Map<string, boolean> {
+  return new Map([
+    ...ID_ROUTES.map((r) => [`${r.method} ${r.path}`, r.customer] as const),
+    ...AGGREGATES.map((r) => [`GET ${r.path}`, r.customer] as const),
+    ...Object.entries(COVERED_BY_NAMED_TESTS).map(([route, e]) => [route, e.customer] as const),
+    ...Object.entries(NOT_TENANT_DATA).map(([route, e]) => [route, e.customer] as const)
+  ])
+}
+
+/**
+ * Tenant data a customer reaches without naming an id — a list, a summary.
+ * No id means no "another seller's id" to try; what is tested instead is
+ * that the answer does not move when another seller does business or when
+ * the customer's own seller writes a draft.
+ */
+const CUSTOMER_COLLECTIONS: string[] = [
+  ...Object.entries(COVERED_BY_NAMED_TESTS).filter(([, e]) => e.customer).map(([route]) => route),
+  ...AGGREGATES.filter((r) => r.customer).map((r) => `GET ${r.path}`)
+]
+
 describe('🔑 the guard: every route has a cross-tenant test, or a reason it needs none', () => {
   test('no registered route is missing', () => {
     expect(unguarded(registeredRoutes(app))).toEqual([])
@@ -916,6 +943,39 @@ describe('🔑 the guard: every route has a cross-tenant test, or a reason it ne
     expect(stale).toEqual([])
   })
 
+  test('🔑 every flag tells the truth: a customer\'s token reaches exactly the routes marked customer', async () => {
+    // All registered routes, not only the id routes: a new customer route
+    // without an id (a summary, say) must not slip past the customer tests.
+    // A staff-only route turns a customer away (403) before it reads the
+    // input; everything else — 200, 400, 401, 404 — got past that point.
+    const email = `iso-vakt-${suffix}@kund.example.se`
+    const record = await withUserId((await as(tokenA)('POST', '/clients', { email, name: 'Vaktens kund' })).json().client)
+    await setChosenPassword(record.userId, await testPasswordHash())
+    const token = (await loginAs(app, email, '198.51.100.205')).accessToken
+
+    const flags = customerFlags()
+    // Logout really revokes this token, so it goes last.
+    const routes = [...registeredRoutes(app)].sort(
+      (a, b) => Number(a === 'POST /auth/logout') - Number(b === 'POST /auth/logout') || a.localeCompare(b)
+    )
+    const answers: string[] = []
+    for (const route of routes) {
+      const [method, path] = route.split(' ') as ['GET' | 'POST' | 'PATCH' | 'DELETE', string]
+      const res = await as(token)(method, path.replace(/\{[^}]+\}/g, NEVER_EXISTED), method === 'GET' ? undefined : {})
+      answers.push(`${route} → ${res.statusCode === 403 ? 'staff only' : 'customer reaches'}`)
+    }
+
+    expect(answers).toEqual(routes.map((route) => `${route} → ${flags.get(route) ? 'customer reaches' : 'staff only'}`))
+  })
+
+  test('a customer reaches tenant data without an id only by GET — a write needs its own test', () => {
+    // The generated test below only reads. A customer route that changes
+    // something would pass it while doing who knows what; list it here only
+    // once it has an isolation test of its own.
+    expect(CUSTOMER_COLLECTIONS.filter((route) => !route.startsWith('GET '))).toEqual([])
+    expect(CUSTOMER_COLLECTIONS).toEqual(['GET /invoices', 'GET /clients/me'])
+  })
+
   test('it would catch a new route (the guard is not vacuous)', () => {
     const withNewRoute = new Set([...registeredRoutes(app), 'GET /reports/ny-rapport'])
     expect(unguarded(withNewRoute)).toEqual(['GET /reports/ny-rapport'])
@@ -923,4 +983,37 @@ describe('🔑 the guard: every route has a cross-tenant test, or a reason it ne
     expect(registeredRoutes(app).has('POST /auth/set-password')).toBe(true)
     expect(registeredRoutes(app).size).toBeGreaterThan(20)
   })
+})
+
+describe('🏢 every customer route without an id: another seller\'s business, or a draft, does not move it', () => {
+  let customerToken: string
+  let record: { id: string; userId: string }
+  let clientOfB: string
+
+  beforeAll(async () => {
+    const email = `iso-samling-${suffix}@kund.example.se`
+    record = await withUserId((await as(tokenA)('POST', '/clients', { email, name: 'Samlingens kund' })).json().client)
+    await setChosenPassword(record.userId, await testPasswordHash())
+    customerToken = (await loginAs(app, email, '198.51.100.206')).accessToken
+    clientOfB = (await as(tokenB)('POST', '/clients', { email: `iso-samling-b-${suffix}@kund.example.se`, name: 'Betas samlingskund' })).json().client.id
+    // Something of its own to see, or an empty answer would pass trivially.
+    await createInvoice(tokenA, record.id, true)
+  })
+
+  for (const route of CUSTOMER_COLLECTIONS) {
+    test(route, async () => {
+      const path = route.split(' ')[1]!
+      const read = async () => {
+        const res = await as(customerToken)('GET', path)
+        expect(res.statusCode).toBe(200)
+        return res.json()
+      }
+
+      const before = await read()
+      await createInvoice(tokenB, clientOfB, true) // another seller does business
+      await createInvoice(tokenA, record.id, false) // its own seller drafts one for it
+
+      expect(await read()).toEqual(before)
+    })
+  }
 })
