@@ -68,6 +68,15 @@ export async function createOrganization(
 }
 
 /**
+ * An organization by id. For an admin, the id comes from their verified
+ * token, so this is always the caller's OWN organization — never one the
+ * request names.
+ */
+export async function findOrganizationById(id: string): Promise<OrganizationRecord | null> {
+  return prisma.organization.findUnique({ where: { id }, select: organizationSelect })
+}
+
+/**
  * Looks an organization up by its organisationsnummer.
  *
  * For operator tools (seeding the first admin), where a human knows the

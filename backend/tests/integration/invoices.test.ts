@@ -249,8 +249,16 @@ describe('🎯 IDOR — reading invoices', () => {
   let bobInvoiceId: string
 
   beforeAll(async () => {
-    aliceInvoiceId = (await asAdmin()('POST', '/invoices', invoiceBody(alice.id))).json().invoice.id
-    bobInvoiceId = (await asAdmin()('POST', '/invoices', invoiceBody(bob.id))).json().invoice.id
+    // Sent, both: a customer never sees a DRAFT (ADR 56), so with drafts
+    // these tests would pass for the wrong reason — Bob's 404 would be about
+    // the status, not about whose invoice it is.
+    const issued = async (clientId: string) => {
+      const id: string = (await asAdmin()('POST', '/invoices', invoiceBody(clientId))).json().invoice.id
+      await asAdmin()('POST', `/invoices/${id}/send`)
+      return id
+    }
+    aliceInvoiceId = await issued(alice.id)
+    bobInvoiceId = await issued(bob.id)
   })
 
   test('Alice can read her own invoice', async () => {

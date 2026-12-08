@@ -7,7 +7,8 @@ import { authorize } from '../middleware/authorize.ts'
 
 export default async function auditLogRoutes(app: FastifyInstance) {
   /**
-   * GET /audit-log — a page of the log, newest first. Admin only.
+   * GET /audit-log — a page of the caller's organization's log, newest
+   * first. Admin only.
    *
    * There is no POST, PATCH or DELETE here and there never will be. Rows
    * are written by the services as a side effect of the actions they

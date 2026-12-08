@@ -7,7 +7,7 @@ import { authorize } from '../middleware/authorize.ts'
 
 export default async function dashboardRoutes(app: FastifyInstance) {
   /**
-   * GET /dashboard — totals across every client.
+   * GET /dashboard — totals across every client of the caller's organization.
    *
    * Admin only, and there is no client variant of this route. A client's
    * "dashboard" is their own invoice list, which GET /invoices already scopes

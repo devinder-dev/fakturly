@@ -258,18 +258,35 @@ export async function findInvoiceByIdUnscoped(id: string): Promise<InvoiceRecord
 }
 
 /**
- * An invoice, if it is addressed to one of these customer records.
+ * What a customer may see: invoices addressed to one of their own customer
+ * records, and never a DRAFT (owner's decision, ADR 56). A draft has not
+ * been issued — it has no due date anyone agreed to, its amounts may still
+ * change, and its number may yet become a documented gap. It is not an
+ * invoice to anyone but its seller.
+ *
+ * `NOT`, not `status: { not: 'DRAFT' }`: the list below spreads a status
+ * filter from the query string over this, and a `status` key there would
+ * REPLACE one here — `?status=DRAFT` would have brought the drafts back.
+ * A separate key cannot be overwritten.
+ */
+function visibleToCustomer(clientIds: string[]): Prisma.InvoiceWhereInput {
+  return { clientId: { in: clientIds }, NOT: { status: 'DRAFT' } }
+}
+
+/**
+ * An invoice, if this customer may see it.
  *
  * The portal's read. Scoped by the caller's own Client ids — one per seller
  * they buy from — not by an organization: a customer of two sellers may see
- * both sellers' invoices, and nobody else's.
+ * both sellers' invoices, and nobody else's. A draft answers exactly like an
+ * id that never existed.
  */
 export async function findInvoiceOfClients(
   clientIds: string[],
   id: string
 ): Promise<InvoiceRecord | null> {
   return prisma.invoice.findFirst({
-    where: { id, clientId: { in: clientIds } },
+    where: { id, ...visibleToCustomer(clientIds) },
     select: invoiceSelect
   })
 }
@@ -302,13 +319,13 @@ export async function listInvoices(
   )
 }
 
-/** Invoices addressed to these customer records — the portal list, across
- *  every seller the caller buys from. */
+/** The invoices this customer may see — the portal list, across every
+ *  seller the caller buys from. Drafts are not in it, nor in its total. */
 export async function listInvoicesOfClients(
   clientIds: string[],
   filter: Omit<ListInvoicesFilter, 'clientId'>
 ): Promise<ListInvoicesResult> {
-  return pageOfInvoices({ clientId: { in: clientIds } }, filter)
+  return pageOfInvoices(visibleToCustomer(clientIds), filter)
 }
 
 /**

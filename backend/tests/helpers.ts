@@ -61,6 +61,47 @@ export async function buildTestApp(
 }
 
 /**
+ * Every route the app registered, as "METHOD /path/{param}".
+ *
+ * Shared by the OpenAPI test (every route documented) and the tenant
+ * isolation guard (every route has a cross-tenant test). Parses
+ * `printRoutes({ commonPrefix: false })`, which draws a tree:
+ *
+ *   ├── /invoices (POST, GET, HEAD)
+ *   │   └── /:id (GET, HEAD, DELETE)
+ *   │       ├── /pdf (GET, HEAD)
+ *
+ * Each line is a path segment at a depth given by its indentation; the full
+ * path is the segments of its ancestors joined. HEAD and OPTIONS are
+ * Fastify's own additions and are dropped.
+ */
+export function registeredRoutes(app: FastifyInstance): Set<string> {
+  const lines = app.printRoutes({ commonPrefix: false }).split('\n').filter(Boolean)
+  const stack: string[] = []
+  const routes = new Set<string>()
+
+  for (const line of lines) {
+    const match = line.match(/^([│ ]*)(?:├── |└── )(\S+)(?: \(([^)]+)\))?/)
+    if (!match) continue
+
+    const depth = Math.floor(match[1]!.length / 4)
+    const segment = match[2]!
+    const methods = match[3]?.split(', ') ?? []
+
+    stack.length = depth
+    stack.push(segment)
+
+    const path = stack.join('').replace(/\/:(\w+)/g, '/{$1}')
+    for (const method of methods) {
+      if (method === 'HEAD' || method === 'OPTIONS') continue
+      routes.add(`${method} ${path}`)
+    }
+  }
+
+  return routes
+}
+
+/**
  * Clears rate-limit and login-attempt state.
  *
  * Call between tests that log in. Both limiters are shared, global and

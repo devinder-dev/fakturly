@@ -81,15 +81,27 @@ export type AuditLogPage = {
 }
 
 /**
- * A page of the log, newest first.
+ * A page of ONE organization's log, newest first.
  *
- * Every filter maps onto an index the schema already has: [action,
- * createdAt], [userId, createdAt]. resourceId is not indexed — "everything
- * that happened to this invoice" is a rare, human-driven query and the table
- * is scanned for it. Worth an index the day it is not rare.
+ * The scope is `organizationId` and nothing else (ADR 56) — never "rows
+ * whose user is one of this organization's staff". An invite is filed under
+ * no organization (it concerns a login, which belongs to none) but carries
+ * the inviting admin's userId. Selecting by staff would show that row for a
+ * brand-new customer and not for someone else's existing one, and the
+ * identical 201 of POST /clients would have been for nothing. The filters
+ * below only narrow WITHIN the scope: another organization's userId or
+ * resourceId matches nothing here, which says nothing about whether it exists.
+ *
+ * [organizationId, createdAt] is the index this reads by. resourceId is not
+ * indexed — "everything that happened to this invoice" is a rare,
+ * human-driven query, scanned within one organization's rows.
  */
-export async function findAuditEntries(filter: AuditLogFilter): Promise<AuditLogPage> {
+export async function findAuditEntries(
+  organizationId: string,
+  filter: AuditLogFilter
+): Promise<AuditLogPage> {
   const where = {
+    organizationId,
     ...(filter.action ? { action: filter.action } : {}),
     ...(filter.resourceId ? { resourceId: filter.resourceId } : {}),
     ...(filter.userId ? { userId: filter.userId } : {})

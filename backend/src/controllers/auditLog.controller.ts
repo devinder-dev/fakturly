@@ -3,6 +3,8 @@
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import * as auditService from '../services/audit.service.ts'
+import { UnauthenticatedError } from '../lib/errors.ts'
+import { toActor } from '../types/auth.ts'
 
 /**
  * Filters for the log.
@@ -23,7 +25,10 @@ const auditQuerySchema = z.object({
 
 export async function listAuditLog(request: FastifyRequest, reply: FastifyReply) {
   const query = auditQuerySchema.parse(request.query)
-  const page = await auditService.listAuditEntries(query)
+  const caller = request.authUser
+  if (!caller) throw new UnauthenticatedError()
+
+  const page = await auditService.listAuditEntries(toActor(caller).organizationId, query)
 
   return reply.code(200).send({
     entries: page.entries,

@@ -1,4 +1,8 @@
 // report.repository.ts — the reads behind the reports. Nothing is written.
+//
+// Every function takes organizationId FIRST (ADR 56): a report is an
+// aggregate, it names no row, so nothing else would ever stop it summing
+// every company's invoices into one VAT return.
 
 import { prisma } from '../lib/prisma.ts'
 import type { TransactionType } from '../generated/prisma/client.ts'
@@ -22,9 +26,9 @@ export type OpenInvoice = {
  * small, and the bucket edges are a business rule that belongs where it can
  * be read and tested without a database.
  */
-export async function findOpenInvoices(): Promise<OpenInvoice[]> {
+export async function findOpenInvoices(organizationId: string): Promise<OpenInvoice[]> {
   const rows = await prisma.invoice.findMany({
-    where: { type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
+    where: { organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
     select: {
       id: true,
       invoiceNumber: true,
@@ -68,11 +72,18 @@ export type VatByRate = {
  * exactly the query that grows with the business, and SUM ... GROUP BY is
  * what the database is for.
  */
-export async function sumVatByRate(from: Date, to: Date): Promise<VatByRate[]> {
+export async function sumVatByRate(
+  organizationId: string,
+  from: Date,
+  to: Date
+): Promise<VatByRate[]> {
   const groups = await prisma.invoiceItem.groupBy({
     by: ['vatRate'],
+    // Line items have no organization of their own (a child-only table,
+    // ADR 56); they are scoped through the invoice they belong to.
     where: {
       invoice: {
+        organizationId,
         status: { not: 'DRAFT' },
         sentAt: { gte: from, lt: to }
       }
@@ -91,9 +102,13 @@ export async function sumVatByRate(from: Date, to: Date): Promise<VatByRate[]> {
 }
 
 /** How many documents the VAT figures are drawn from. */
-export async function countIssuedInPeriod(from: Date, to: Date): Promise<number> {
+export async function countIssuedInPeriod(
+  organizationId: string,
+  from: Date,
+  to: Date
+): Promise<number> {
   return prisma.invoice.count({
-    where: { status: { not: 'DRAFT' }, sentAt: { gte: from, lt: to } }
+    where: { organizationId, status: { not: 'DRAFT' }, sentAt: { gte: from, lt: to } }
   })
 }
 
@@ -115,12 +130,15 @@ export type LedgerRowForExport = {
  * invoice across revenue and VAT accounts. Oldest first — a SIE file is
  * numbered in order.
  */
-export async function findLedgerRowsForYear(year: number): Promise<LedgerRowForExport[]> {
+export async function findLedgerRowsForYear(
+  organizationId: string,
+  year: number
+): Promise<LedgerRowForExport[]> {
   const from = new Date(Date.UTC(year, 0, 1))
   const to = new Date(Date.UTC(year + 1, 0, 1))
 
   return prisma.transaction.findMany({
-    where: { createdAt: { gte: from, lt: to } },
+    where: { organizationId, createdAt: { gte: from, lt: to } },
     select: {
       id: true,
       type: true,

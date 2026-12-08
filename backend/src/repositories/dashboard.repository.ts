@@ -15,6 +15,11 @@
 // Reading "received this month" from Invoice.paidAt would give the same
 // answer today and a different one the day someone corrects a payment: the
 // ledger keeps the original row and adds an adjustment, paidAt just changes.
+//
+// Every function takes organizationId FIRST and puts it in its WHERE
+// (ADR 56). An aggregate is the easiest query to leave unscoped — it names
+// no row, so no "is this row mine?" check ever runs — and an unscoped SUM
+// is every company's money on one admin's screen.
 
 import { prisma } from '../lib/prisma.ts'
 
@@ -29,11 +34,11 @@ export type AmountWithCount = {
  * Prisma's _sum returns null over an empty set rather than 0 — an easy way
  * to send `null` to a frontend that expected a number.
  */
-export async function sumOutstanding(): Promise<AmountWithCount> {
+export async function sumOutstanding(organizationId: string): Promise<AmountWithCount> {
   const result = await prisma.invoice.aggregate({
     // type: INVOICE — a credit note is SENT too, with a negative gross, and
     // would silently shrink the figure.
-    where: { type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
+    where: { organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
     _sum: { grossTotalOre: true, lateFeeOre: true, reminderFeeOre: true },
     _count: true
   })
@@ -48,9 +53,9 @@ export async function sumOutstanding(): Promise<AmountWithCount> {
 }
 
 /** The subset of outstanding that is past its due date. */
-export async function sumOverdue(): Promise<AmountWithCount> {
+export async function sumOverdue(organizationId: string): Promise<AmountWithCount> {
   const result = await prisma.invoice.aggregate({
-    where: { type: 'INVOICE', status: 'OVERDUE' },
+    where: { organizationId, type: 'INVOICE', status: 'OVERDUE' },
     _sum: { grossTotalOre: true, lateFeeOre: true, reminderFeeOre: true },
     _count: true
   })
@@ -80,9 +85,14 @@ export type MonthlyRow = {
  * year the ledger reaches a million rows — the database is built for exactly
  * this, so we let it do it.
  *
- * Safety: this is a tagged template. `${from}` is sent as a bound parameter,
- * never spliced into the SQL text. The enum names are string literals in the
- * query itself, not values from anywhere.
+ * Safety: this is a tagged template. `${organizationId}` and `${from}` are
+ * sent as bound parameters, never spliced into the SQL text. The enum names
+ * are string literals in the query itself, not values from anywhere.
+ *
+ * Scoping: raw SQL is exactly what a Prisma extension that adds the tenant
+ * filter automatically would NOT see — one reason ADR 56 scopes by an
+ * explicit parameter instead. The Transaction row carries its own copy of
+ * the organization, so no join to Invoice is needed.
  *
  * Time zone: `AT TIME ZONE 'Europe/Stockholm'` before truncating, or an
  * invoice sent at 00:30 on the 1st (Swedish time) lands in the previous
@@ -93,7 +103,7 @@ export type MonthlyRow = {
  * us as a JavaScript bigint. Converted to number below: every value is far
  * below 2^53, and the API speaks numbers.
  */
-export async function sumByMonth(from: Date): Promise<MonthlyRow[]> {
+export async function sumByMonth(organizationId: string, from: Date): Promise<MonthlyRow[]> {
   const rows = await prisma.$queryRaw<
     Array<{ month: Date; type: string; total: bigint }>
   >`
@@ -102,7 +112,8 @@ export async function sumByMonth(from: Date): Promise<MonthlyRow[]> {
       "type",
       SUM("amountOre") AS total
     FROM "Transaction"
-    WHERE "createdAt" >= ${from}
+    WHERE "organizationId" = ${organizationId}
+      AND "createdAt" >= ${from}
       AND "type" IN ('INVOICE_CREATED', 'PAYMENT_RECEIVED')
     GROUP BY 1, 2
     ORDER BY 1
@@ -140,10 +151,13 @@ export type ClientBalance = {
  * Two round trips rather than a JOIN, because Prisma's groupBy cannot
  * include relations — and five names is not a query worth writing raw.
  */
-export async function topClientsByOutstanding(limit: number): Promise<ClientBalance[]> {
+export async function topClientsByOutstanding(
+  organizationId: string,
+  limit: number
+): Promise<ClientBalance[]> {
   const groups = await prisma.invoice.groupBy({
     by: ['clientId'],
-    where: { type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
+    where: { organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
     _sum: { grossTotalOre: true, lateFeeOre: true, reminderFeeOre: true },
     _count: { _all: true },
     orderBy: { _sum: { grossTotalOre: 'desc' } },
@@ -152,8 +166,11 @@ export async function topClientsByOutstanding(limit: number): Promise<ClientBala
 
   if (groups.length === 0) return []
 
+  // Scoped too, although the ids came from this organization's own
+  // invoices: the composite foreign key already makes another tenant's
+  // client impossible there, and this keeps it true if that ever changes.
   const clients = await prisma.client.findMany({
-    where: { id: { in: groups.map((group) => group.clientId) } },
+    where: { organizationId, id: { in: groups.map((group) => group.clientId) } },
     select: { id: true, name: true }
   })
   const nameById = new Map(clients.map((client) => [client.id, client.name]))

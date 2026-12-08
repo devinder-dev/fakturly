@@ -118,12 +118,18 @@ export async function record(input: AuditInput): Promise<void> {
 }
 
 /**
- * Reads a page of the log. Admin only — enforced on the route.
+ * Reads a page of one organization's log. Admin only — enforced on the route,
+ * and the organization is the admin's own, from the verified token.
  *
- * Deliberately thin. The one thing worth saying: the log is read through the
- * same repository that writes it, and that repository has no update or
- * delete. Reading it does not change it.
+ * Deliberately thin. The log is read through the same repository that writes
+ * it, and that repository has no update or delete. Reading it does not
+ * change it. Rows filed under no organization — failed logins for unknown
+ * addresses, invites, a customer's own actions — are in no admin's view;
+ * they are for the operator, in the database.
  */
-export async function listAuditEntries(filter: AuditLogFilter): Promise<AuditLogPage> {
-  return findAuditEntries(filter)
+export async function listAuditEntries(
+  organizationId: string,
+  filter: AuditLogFilter
+): Promise<AuditLogPage> {
+  return findAuditEntries(organizationId, filter)
 }

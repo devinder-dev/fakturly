@@ -6,9 +6,9 @@
 // the real routes — the way an attacker with a valid login would try it.
 //
 // Part 1 (phase 2): every route that takes an id, the lists, invoice
-// creation, and a customer who buys from two sellers. Part 2 (phase 3) adds
-// the aggregates — dashboard, reports, audit log — and a guard that fails
-// when a new route has no row here.
+// creation, and a customer who buys from two sellers. Part 2 (phase 3): the
+// aggregates — dashboard, reports, audit log — drafts hidden from customers,
+// and a guard that fails when a new route has no row here.
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify'
@@ -22,6 +22,7 @@ import {
   cleanupOrganizations,
   testPasswordHash,
   uniqueSuffix,
+  registeredRoutes,
   prisma
 } from '../helpers.ts'
 import { peekLastNumber } from '../../src/repositories/invoiceNumber.repository.ts'
@@ -524,5 +525,324 @@ describe('🏢 a customer who never accepted the first seller\'s invite', () => 
     // Still pending until they redeem it.
     const user = await prisma.user.findUniqueOrThrow({ where: { id: login.userId } })
     expect(user.passwordSetAt).toBeNull()
+  })
+})
+
+// ═════════════════════════════════════════════════════════════
+// Part 2 (phase 3): the aggregates
+// ═════════════════════════════════════════════════════════════
+//
+// An aggregate names no row, so no "is this row mine?" check ever runs: an
+// unscoped SUM is every company's money on one admin's screen. Each route
+// is read as B, then A does business, then it is read as B again — if B's
+// answer moved, A's rows are in it. The same reads as A must move, or the
+// test would pass by measuring nothing.
+
+const YEAR = stockholmYear()
+
+type AggregateRoute = {
+  path: string
+  /** Fixed parameters, so two reads seconds apart are comparable. */
+  url: string
+  /** What is compared: the answer, minus anything stamped per request. */
+  view: (res: LightMyRequestResponse) => unknown
+}
+
+const AGGREGATES: AggregateRoute[] = [
+  { path: '/dashboard', url: '/dashboard', view: (res) => res.json().dashboard },
+  {
+    path: '/reports/aging',
+    url: '/reports/aging?asOf=2027-06-30T00:00:00.000Z',
+    view: (res) => res.json().report
+  },
+  {
+    path: '/reports/vat',
+    url: `/reports/vat?from=${YEAR}-01-01T00:00:00.000Z&to=${YEAR + 1}-01-01T00:00:00.000Z`,
+    view: (res) => res.json().report
+  },
+  {
+    path: '/reports/sie',
+    url: `/reports/sie?year=${YEAR}`,
+    // #GEN is the generation date — the one line that may differ by itself.
+    view: (res) => res.rawPayload.toString('latin1').replace(/^#GEN .*$/m, '')
+  },
+  { path: '/audit-log', url: '/audit-log?limit=100', view: (res) => res.json() }
+]
+
+/**
+ * A does a bit of everything the aggregates count: an open receivable, an
+ * overdue one, a payment, VAT, ledger rows, audit rows. Each kind matters —
+ * without the overdue invoice, an unscoped "overdue" figure went unnoticed.
+ */
+async function aDoesBusiness() {
+  await createInvoice(tokenA, customerOfA.id, true)
+  const late = await createInvoice(tokenA, customerOfA.id, true)
+  // What the nightly job does at the due date. Set directly: that job runs
+  // across every organization, and this file must not touch anyone else's.
+  await prisma.invoice.update({ where: { id: late }, data: { status: 'OVERDUE' } })
+  const paid = await createInvoice(tokenA, customerOfA.id, true)
+  const { grossTotalOre } = await prisma.invoice.findUniqueOrThrow({ where: { id: paid } })
+  await invoiceRepository.markPaid(orgA, paid, { stripePaymentId: `pi_iso_${paid}`, amountOre: grossTotalOre })
+}
+
+describe('🏢 aggregates: A\'s business never moves B\'s figures', () => {
+  for (const route of AGGREGATES) {
+    test(`GET ${route.path}`, async () => {
+      const read = async (token: string) => {
+        const res = await as(token)('GET', route.url)
+        expect(res.statusCode).toBe(200)
+        return route.view(res)
+      }
+
+      const beforeB = await read(tokenB)
+      const beforeA = await read(tokenA)
+      await aDoesBusiness()
+
+      expect(await read(tokenB)).toEqual(beforeB)
+      // Not vacuous: the same activity is right there in A's own figures.
+      expect(await read(tokenA)).not.toEqual(beforeA)
+    })
+  }
+})
+
+describe('🏢 aggregates: every row in B\'s answer is B\'s', () => {
+  test('the dashboard\'s top debtors and the aging rows are B\'s own customers', async () => {
+    const clientsOfB = new Set(
+      (await prisma.client.findMany({ where: { organizationId: orgB }, select: { id: true } })).map((c) => c.id)
+    )
+    const top = (await as(tokenB)('GET', '/dashboard')).json().dashboard.topClients
+    const aging = (await as(tokenB)('GET', AGGREGATES[1]!.url)).json().report.rows
+
+    expect(top.length).toBeGreaterThan(0)
+    expect(aging.length).toBeGreaterThan(0)
+    for (const row of [...top, ...aging]) expect(clientsOfB.has(row.clientId)).toBe(true)
+  })
+
+  test('the VAT report counts B\'s issued documents and no others', async () => {
+    const report = (await as(tokenB)('GET', AGGREGATES[2]!.url)).json().report
+    const issuedByB = await prisma.invoice.count({
+      where: {
+        organizationId: orgB,
+        status: { not: 'DRAFT' },
+        sentAt: { gte: new Date(`${YEAR}-01-01T00:00:00.000Z`), lt: new Date(`${YEAR + 1}-01-01T00:00:00.000Z`) }
+      }
+    })
+
+    expect(issuedByB).toBeGreaterThan(0)
+    expect(report.documentCount).toBe(issuedByB)
+  })
+
+  test('the SIE file names B in #FNAMN and #ORGNR, and has one verification per B ledger row', async () => {
+    const organization = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    const text = (await as(tokenB)('GET', `/reports/sie?year=${YEAR}`)).rawPayload.toString('latin1')
+
+    expect(text).toContain(`#FNAMN "${organization.name}"`)
+    expect(text).toContain(`#ORGNR ${organization.orgNumber}`)
+    expect(text).not.toContain('Alfa AB')
+
+    // B's ledger so far is invoices created, nothing paid or credited, and
+    // each of those becomes exactly one verification.
+    const ledgerOfB = await prisma.transaction.count({ where: { organizationId: orgB } })
+    expect(text.split('#VER ').length - 1).toBe(ledgerOfB)
+  })
+
+  test('every audit entry B sees is filed under B', async () => {
+    const entries: Array<{ id: string }> = (await as(tokenB)('GET', '/audit-log?limit=100')).json().entries
+    const filed = await prisma.auditLog.findMany({
+      where: { id: { in: entries.map((e) => e.id) } },
+      select: { organizationId: true }
+    })
+
+    expect(entries.length).toBeGreaterThan(0)
+    expect(filed).toHaveLength(entries.length)
+    expect(filed.every((row) => row.organizationId === orgB)).toBe(true)
+  })
+
+  test('B filtering the audit log by A\'s admin or A\'s invoice finds nothing — not refused', async () => {
+    const adminA = await prisma.user.findUniqueOrThrow({ where: { email: ADMIN_A }, select: { id: true } })
+
+    for (const query of [`userId=${adminA.id}`, `resourceId=${sentOfA}`]) {
+      const res = await as(tokenB)('GET', `/audit-log?${query}`)
+      expect(res.statusCode).toBe(200)
+      expect(res.json().pagination.total).toBe(0)
+    }
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// The audit view filters on organizationId, and only on it
+// ─────────────────────────────────────────────────────────────
+
+describe('🔒 an invite never appears in the admin\'s audit view', () => {
+  // INVITE_SENT is filed under no organization — it concerns a login, which
+  // belongs to none — but it carries the inviting admin's userId. A view
+  // that selected "rows by my staff" would show it for a brand-new address
+  // and not for another seller's customer: the identical 201 of POST
+  // /clients, undone by the audit log (ADR 56).
+
+  test('not in the plain view, nor filtered by action, by the admin\'s own id, or by the login', async () => {
+    const email = `iso-inbjuden-${suffix}@kund.example.se`
+    expect((await as(tokenA)('POST', '/clients', { email, name: 'Inbjuden kund' })).statusCode).toBe(201)
+
+    const adminA = await prisma.user.findUniqueOrThrow({ where: { email: ADMIN_A }, select: { id: true } })
+    const login = await prisma.user.findUniqueOrThrow({ where: { email }, select: { id: true } })
+    // The row exists, with A's admin as the actor — or this test proves nothing.
+    const invite = await prisma.auditLog.findFirst({
+      where: { action: 'INVITE_SENT', userId: adminA.id, resourceId: login.id }
+    })
+    expect(invite).not.toBeNull()
+    expect(invite!.organizationId).toBeNull()
+
+    for (const query of ['', 'action=INVITE_SENT', `userId=${adminA.id}`, `resourceId=${login.id}`]) {
+      const res = await as(tokenA)('GET', `/audit-log?limit=100&${query}`)
+      expect(res.statusCode).toBe(200)
+      expect(res.json().entries.map((e: { action: string }) => e.action)).not.toContain('INVITE_SENT')
+      expect(res.json().entries.map((e: { id: string }) => e.id)).not.toContain(invite!.id)
+    }
+  })
+
+  test('🔑 adding a brand-new address and another seller\'s customer leave the same trail in the view', async () => {
+    const newEntries = async (email: string) => {
+      const before = (await as(tokenA)('GET', '/audit-log?limit=100')).json()
+      expect((await as(tokenA)('POST', '/clients', { email, name: 'Spårkund' })).statusCode).toBe(201)
+      const after = (await as(tokenA)('GET', '/audit-log?limit=100')).json()
+      const seen = new Set(before.entries.map((e: { id: string }) => e.id))
+      return {
+        count: after.pagination.total - before.pagination.total,
+        actions: after.entries
+          .filter((e: { id: string }) => !seen.has(e.id))
+          .map((e: { action: string; resource: string }) => `${e.action} ${e.resource}`)
+      }
+    }
+
+    const ofB = `iso-spar-b-${suffix}@kund.example.se`
+    await as(tokenB)('POST', '/clients', { email: ofB, name: 'Betas kund' })
+
+    const brandNew = await newEntries(`iso-spar-ny-${suffix}@kund.example.se`)
+    const existing = await newEntries(ofB)
+
+    expect(existing).toEqual(brandNew)
+    expect(brandNew).toEqual({ count: 1, actions: ['CLIENT_CREATED Client'] })
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Drafts are the seller's business only
+// ─────────────────────────────────────────────────────────────
+
+describe('🏢 a customer never sees its seller\'s drafts', () => {
+  let customerToken: string
+  let draft: string
+  let issued: string
+
+  beforeAll(async () => {
+    const email = `iso-utkast-${suffix}@kund.example.se`
+    const record = await withUserId(
+      (await as(tokenA)('POST', '/clients', { email, name: 'Utkastets kund' })).json().client
+    )
+    await setChosenPassword(record.userId, await testPasswordHash())
+    customerToken = (await loginAs(app, email, '198.51.100.204')).accessToken
+
+    draft = await createInvoice(tokenA, record.id, false)
+    issued = await createInvoice(tokenA, record.id, true)
+  })
+
+  for (const path of ['/invoices/{id}', '/invoices/{id}/pdf']) {
+    test(`GET ${path} on a draft — 404, identical to an id that never existed`, async () => {
+      const theDraft = await as(customerToken)('GET', path.replace('{id}', draft))
+      const nobodys = await as(customerToken)('GET', path.replace('{id}', NEVER_EXISTED))
+
+      expect(theDraft.statusCode).toBe(404)
+      expect(comparable(theDraft)).toEqual(comparable(nobodys))
+    })
+  }
+
+  test('the list and its total leave the draft out — even when asked for drafts', async () => {
+    const all = (await as(customerToken)('GET', '/invoices?limit=100')).json()
+    expect(all.invoices.map((i: { id: string }) => i.id)).toEqual([issued])
+    expect(all.pagination.total).toBe(1)
+
+    // A status filter from the query string must not override the rule.
+    const asked = (await as(customerToken)('GET', '/invoices?status=DRAFT')).json()
+    expect(asked.invoices).toEqual([])
+    expect(asked.pagination.total).toBe(0)
+  })
+
+  test('…while the seller sees it, and the customer does the moment it is sent', async () => {
+    expect((await as(tokenA)('GET', `/invoices/${draft}`)).statusCode).toBe(200)
+
+    await as(tokenA)('POST', `/invoices/${draft}/send`)
+    expect((await as(customerToken)('GET', `/invoices/${draft}`)).statusCode).toBe(200)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// The guard: no route without a cross-tenant test
+// ─────────────────────────────────────────────────────────────
+//
+// Every route Fastify registered must be in one of the tables that drive
+// the tests above, or listed below with the reason it holds no tenant
+// data. A new route fails CI here until someone writes its isolation test
+// — or writes down, for a reviewer to judge, why it needs none.
+
+/** Covered by a named test in this file rather than by one of the tables. */
+const COVERED_BY_NAMED_TESTS: Record<string, string> = {
+  'GET /invoices': "lists contain only the caller's organization",
+  'GET /clients': "lists contain only the caller's organization",
+  'POST /invoices': "POST /invoices with A's client id",
+  'POST /clients': "B adding A's customer looks exactly like adding a brand-new one",
+  'GET /clients/me': 'a customer who buys from both A and B — both records, nothing else'
+}
+
+/** Routes that hold no tenant data, or answer only about the caller. */
+const NOT_TENANT_DATA: Record<string, string> = {
+  'GET /health': 'liveness: no data at all',
+  'GET /health/ready': 'readiness: pings the database, returns no rows',
+  'POST /auth/login': 'proves who the caller is; the org claim is read from the DB (auth.test.ts)',
+  'POST /auth/refresh': "the caller's own session; org re-read from the DB (auth.test.ts)",
+  'POST /auth/logout': "revokes the caller's own session",
+  'POST /auth/set-password': 'redeems a token the caller holds; no organization is involved',
+  'GET /auth/me': "the caller's own profile",
+  'GET /docs': 'the static API reference',
+  'GET /docs/openapi.json': 'the static API reference',
+  'POST /webhooks/stripe':
+    'deliberately cross-tenant: learns the org from the invoice and refuses a session from another (payments.test.ts)',
+  'GET /demo': 'DEMO_MODE only: the public demo logins'
+}
+
+/** Registered only under a flag, so may be absent from the test app. */
+const CONDITIONAL = new Set(['GET /demo'])
+
+function guarded(): Set<string> {
+  return new Set([
+    ...ID_ROUTES.map((r) => `${r.method} ${r.path}`),
+    ...AGGREGATES.map((r) => `GET ${r.path}`),
+    ...Object.keys(COVERED_BY_NAMED_TESTS),
+    ...Object.keys(NOT_TENANT_DATA)
+  ])
+}
+
+function unguarded(routes: Set<string>): string[] {
+  const known = guarded()
+  return [...routes].filter((route) => !known.has(route)).sort()
+}
+
+describe('🔑 the guard: every route has a cross-tenant test, or a reason it needs none', () => {
+  test('no registered route is missing', () => {
+    expect(unguarded(registeredRoutes(app))).toEqual([])
+  })
+
+  test('no entry names a route that does not exist', () => {
+    const registered = registeredRoutes(app)
+    const stale = [...guarded()].filter((route) => !registered.has(route) && !CONDITIONAL.has(route))
+    expect(stale).toEqual([])
+  })
+
+  test('it would catch a new route (the guard is not vacuous)', () => {
+    const withNewRoute = new Set([...registeredRoutes(app), 'GET /reports/ny-rapport'])
+    expect(unguarded(withNewRoute)).toEqual(['GET /reports/ny-rapport'])
+    // The parser sees the routes, too: an empty set would pass everything.
+    expect(registeredRoutes(app).has('POST /auth/set-password')).toBe(true)
+    expect(registeredRoutes(app).size).toBeGreaterThan(20)
   })
 })

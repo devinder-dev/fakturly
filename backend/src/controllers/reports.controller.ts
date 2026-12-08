@@ -28,9 +28,16 @@ function sendFile(reply: FastifyReply, filename: string, contentType: string, bo
     .send(body)
 }
 
+/** The caller's organization, from the verified token. Admin-only routes. */
+function organizationOf(request: FastifyRequest): string {
+  const caller = request.authUser
+  if (!caller) throw new UnauthenticatedError()
+  return toActor(caller).organizationId
+}
+
 export async function aging(request: FastifyRequest, reply: FastifyReply) {
   const query = agingQuerySchema.parse(request.query)
-  const report = await reportService.agingReport(query.asOf)
+  const report = await reportService.agingReport(organizationOf(request), query.asOf)
 
   if (query.format === 'csv') {
     const stamp = report.asOf.toISOString().slice(0, 10)
@@ -48,7 +55,7 @@ export async function aging(request: FastifyRequest, reply: FastifyReply) {
 
 export async function vat(request: FastifyRequest, reply: FastifyReply) {
   const query = vatQuerySchema.parse(request.query)
-  const report = await reportService.vatReport(query.from, query.to)
+  const report = await reportService.vatReport(organizationOf(request), query.from, query.to)
 
   if (query.format === 'csv') {
     const from = query.from.toISOString().slice(0, 10)

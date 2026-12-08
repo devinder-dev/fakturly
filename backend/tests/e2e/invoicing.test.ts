@@ -168,7 +168,7 @@ describe('3. the admin writes an invoice', () => {
   })
 })
 
-describe('4. the customer signs in and sees their invoice', () => {
+describe('4. the customer signs in — before the invoice is sent', () => {
   beforeAll(async () => {
     // Stand in for the invite email, which arrives in week 3.
     await prisma.user.update({
@@ -185,22 +185,24 @@ describe('4. the customer signs in and sees their invoice', () => {
     expect(res.json().clients.map((c: { name: string }) => c.name)).toEqual(['Nordic Design AB'])
   })
 
-  test('their invoice list contains only their own', async () => {
-    await authed(app, adminToken)('POST', '/invoices', {
+  test('…but not their invoice yet: a draft is the seller’s business', async () => {
+    // Not issued, no agreed due date, amounts that may still change: a
+    // customer never sees a DRAFT (ADR 56). It appears once it is sent.
+    const list = await authed(app, clientToken)('GET', '/invoices')
+    expect(list.json().invoices).toEqual([])
+    expect((await authed(app, clientToken)('GET', `/invoices/${invoiceId}`)).statusCode).toBe(404)
+  })
+
+  test('🔒 another customer’s invoice is invisible, not merely forbidden', async () => {
+    // Sent, so it is hidden because it is someone else's — not because it
+    // is a draft.
+    const created = await authed(app, adminToken)('POST', '/invoices', {
       clientId: otherClient.id,
       dueDate: '2026-12-31T00:00:00.000Z',
       items: [{ description: 'X', quantity: 1, unitPriceOre: 10_000, vatRate: VatRate.STANDARD }]
     })
-
-    const res = await authed(app, clientToken)('GET', '/invoices')
-    const clientIds = new Set(res.json().invoices.map((i: { clientId: string }) => i.clientId))
-
-    expect([...clientIds]).toEqual([client.id])
-  })
-
-  test('🔒 another customer’s invoice is invisible, not merely forbidden', async () => {
-    const others = await authed(app, adminToken)('GET', `/invoices?clientId=${otherClient.id}`)
-    const otherInvoiceId = others.json().invoices[0].id
+    const otherInvoiceId: string = created.json().invoice.id
+    await authed(app, adminToken)('POST', `/invoices/${otherInvoiceId}/send`)
 
     const notYours = await authed(app, clientToken)('GET', `/invoices/${otherInvoiceId}`)
     const neverExisted = await authed(app, clientToken)('GET', '/invoices/clfakeinvoiceid00')
@@ -231,6 +233,15 @@ describe('5. the admin sends the invoice', () => {
     expect(ledger).toHaveLength(1)
     expect(ledger[0]!.type).toBe('INVOICE_CREATED')
     expect(ledger[0]!.amountOre).toBe(res.json().invoice.grossTotalOre)
+  })
+
+  test('…and now the customer sees it — and only their own', async () => {
+    const res = await authed(app, clientToken)('GET', '/invoices')
+    const ids = res.json().invoices.map((i: { id: string }) => i.id)
+    const clientIds = new Set(res.json().invoices.map((i: { clientId: string }) => i.clientId))
+
+    expect(ids).toEqual([invoiceId])
+    expect([...clientIds]).toEqual([client.id])
   })
 
   test('🔒 and from now on it cannot be deleted', async () => {

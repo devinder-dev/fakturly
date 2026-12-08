@@ -9,10 +9,11 @@
 // "what did the receivables look like on 31 December" is a normal call.
 
 import * as reportRepository from '../repositories/report.repository.ts'
+import * as organizationRepository from '../repositories/organization.repository.ts'
+import { NotFoundError } from '../lib/errors.ts'
 import { totalDueOre, daysBetween } from '../lib/money.ts'
 import { toCsv, csvAmount } from '../lib/csv.ts'
 import { buildSie, encodeCp437, type SieVerification, type SieAccount } from '../lib/sie.ts'
-import { env } from '../lib/env.ts'
 import { record, AuditAction } from './audit.service.ts'
 import type { RequestContext } from './auth.service.ts'
 import type { Actor } from '../types/auth.ts'
@@ -62,8 +63,11 @@ export function agingBucket(daysLate: number): AgingBucketKey {
   return 'over90'
 }
 
-export async function agingReport(asOf: Date = new Date()): Promise<AgingReport> {
-  const open = await reportRepository.findOpenInvoices()
+export async function agingReport(
+  organizationId: string,
+  asOf: Date = new Date()
+): Promise<AgingReport> {
+  const open = await reportRepository.findOpenInvoices(organizationId)
   const byClient = new Map<string, AgingRow>()
   const totals = emptyAmounts()
 
@@ -145,10 +149,10 @@ export type VatReport = {
  * and its credit note cancel to zero within the period — or, if the credit
  * note came in a later period, correctly reduce that period instead.
  */
-export async function vatReport(from: Date, to: Date): Promise<VatReport> {
+export async function vatReport(organizationId: string, from: Date, to: Date): Promise<VatReport> {
   const [rows, documentCount] = await Promise.all([
-    reportRepository.sumVatByRate(from, to),
-    reportRepository.countIssuedInPeriod(from, to)
+    reportRepository.sumVatByRate(organizationId, from, to),
+    reportRepository.countIssuedInPeriod(organizationId, from, to)
   ])
 
   const totals = rows.reduce(
@@ -315,7 +319,14 @@ export async function sieExport(
   actor: Actor,
   context: RequestContext = {}
 ): Promise<SieExport> {
-  const rows = await reportRepository.findLedgerRowsForYear(year)
+  const [rows, organization] = await Promise.all([
+    reportRepository.findLedgerRowsForYear(actor.organizationId, year),
+    organizationRepository.findOrganizationById(actor.organizationId)
+  ])
+  // The actor's organization comes from a verified token, so this only
+  // happens if a tenant were deleted while its admin's token was still
+  // valid — and there is no tenant deletion. Fail closed all the same.
+  if (!organization) throw new NotFoundError('Organisationen')
 
   const verifications: SieVerification[] = []
   let skipped = 0
@@ -325,9 +336,12 @@ export async function sieExport(
     else skipped += 1
   }
 
+  // #FNAMN and #ORGNR name the company whose books these are. Each tenant
+  // imports the file into ITS OWN bookkeeping, which checks them: one
+  // company name for every tenant would be wrong for all but one of them.
   const text = buildSie({
-    companyName: env.COMPANY_NAME,
-    orgNumber: env.COMPANY_ORG_NUMBER,
+    companyName: organization.name,
+    orgNumber: organization.orgNumber,
     year,
     generatedAt: new Date(),
     accounts: Object.values(ACCOUNTS),

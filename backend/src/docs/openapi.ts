@@ -281,7 +281,7 @@ export const paths: Record<string, Record<string, unknown>> = {
   '/invoices': {
     get: {
       tags: ['Invoices'], summary: 'List invoices', ...anyRole, parameters: queryParams(invoiceListQuerySchema),
-      description: 'An ADMIN sees every invoice and may filter by clientId. A CLIENT is scoped to their own in the query itself; clientId is ignored.',
+      description: "An ADMIN sees every invoice of their organization and may filter by clientId. A CLIENT sees the issued invoices addressed to their own customer records, across every seller they buy from — never a DRAFT, even with status=DRAFT; clientId is ignored.",
       responses: { ...anyRole.responses, 200: json({ type: 'object', properties: { invoices: { type: 'array', items: { $ref: '#/components/schemas/Invoice' } }, pagination: { $ref: '#/components/schemas/Pagination' } } }) }
     },
     post: {
@@ -292,11 +292,11 @@ export const paths: Record<string, Record<string, unknown>> = {
     }
   },
   '/invoices/{id}': {
-    get: { tags: ['Invoices'], summary: 'One invoice, with its ledger', ...anyRole, parameters: [idParam], responses: { ...anyRole.responses, 200: invoiceResponse, 404: errorResponse('Not found, or not yours') } },
+    get: { tags: ['Invoices'], summary: 'One invoice, with its ledger', ...anyRole, parameters: [idParam], responses: { ...anyRole.responses, 200: invoiceResponse, 404: errorResponse('Not found, not yours, or — for a customer — still a draft') } },
     delete: { tags: ['Invoices'], summary: 'Delete a DRAFT', ...admin, parameters: [idParam], description: 'Drafts only. A sent invoice is in the legal number series and is corrected with a credit note instead.', responses: { ...admin.responses, 204: { description: 'Deleted' }, 422: errorResponse('Not a draft') } }
   },
   '/invoices/{id}/pdf': {
-    get: { tags: ['Invoices'], summary: 'The printable document', ...anyRole, parameters: [idParam], description: 'Rendered on every request from the invoice row. Contains every field mervärdesskattelagen requires, plus bankgiro and a Luhn-checked OCR reference.', responses: { ...anyRole.responses, 200: { description: 'application/pdf, inline', content: { 'application/pdf': { schema: { type: 'string', format: 'binary' } } } }, 404: errorResponse('Not found, or not yours') } }
+    get: { tags: ['Invoices'], summary: 'The printable document', ...anyRole, parameters: [idParam], description: 'Rendered on every request from the invoice row. Contains every field mervärdesskattelagen requires, plus bankgiro and a Luhn-checked OCR reference.', responses: { ...anyRole.responses, 200: { description: 'application/pdf, inline', content: { 'application/pdf': { schema: { type: 'string', format: 'binary' } } } }, 404: errorResponse('Not found, not yours, or — for a customer — still a draft') } }
   },
   '/invoices/{id}/send': {
     post: { tags: ['Invoices'], summary: 'DRAFT → SENT', ...admin, parameters: [idParam], description: 'The invoice becomes a financial document: the ledger row is written atomically with the status change, the customer is emailed, and the invoice can never be edited again.', responses: { ...admin.responses, 200: invoiceResponse, 422: errorResponse('Not a draft') } }
@@ -312,16 +312,16 @@ export const paths: Record<string, Record<string, unknown>> = {
   },
 
   '/dashboard': {
-    get: { tags: ['Reports'], summary: 'Admin overview', ...admin, description: 'Outstanding and overdue from the invoice table; invoiced and received per month from the ledger; top debtors.', responses: { ...admin.responses, 200: json({ type: 'object', properties: { dashboard: { type: 'object' } } }) } }
+    get: { tags: ['Reports'], summary: 'Admin overview', ...admin, description: "The caller's organization only. Outstanding and overdue from the invoice table; invoiced and received per month from the ledger; top debtors.", responses: { ...admin.responses, 200: json({ type: 'object', properties: { dashboard: { type: 'object' } } }) } }
   },
   '/reports/aging': {
-    get: { tags: ['Reports'], summary: 'Kundreskontra — who owes what, and how late', ...admin, parameters: queryParams(agingQuerySchema, ['asOf']), responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' } } }
+    get: { tags: ['Reports'], summary: 'Kundreskontra — who owes what, and how late', ...admin, description: "The caller's organization only.", parameters: queryParams(agingQuerySchema, ['asOf']), responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' } } }
   },
   '/reports/vat': {
-    get: { tags: ['Reports'], summary: 'Momsrapport — net and VAT per rate for a period', ...admin, parameters: queryParams(vatQuerySchema, ['from', 'to']), description: '`to` is exclusive. Credit notes reduce the period.', responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' }, 400: errorResponse('Inverted or over-long period') } }
+    get: { tags: ['Reports'], summary: 'Momsrapport — net and VAT per rate for a period', ...admin, parameters: queryParams(vatQuerySchema, ['from', 'to']), description: "The caller's organization only. `to` is exclusive. Credit notes reduce the period.", responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' }, 400: errorResponse('Inverted or over-long period') } }
   },
   '/reports/sie': {
-    get: { tags: ['Reports'], summary: 'SIE 4 export of the ledger for a year', ...admin, parameters: queryParams(sieQuerySchema), description: 'Balanced verifications on the BAS chart of accounts, encoded in PC8 (CP437). The export is audited.', responses: { ...admin.responses, 200: { description: 'application/octet-stream, attachment' } } }
+    get: { tags: ['Reports'], summary: 'SIE 4 export of the ledger for a year', ...admin, parameters: queryParams(sieQuerySchema), description: "The caller's organization's ledger, with its name and organisationsnummer in #FNAMN and #ORGNR. Balanced verifications on the BAS chart of accounts, encoded in PC8 (CP437). The export is audited.", responses: { ...admin.responses, 200: { description: 'application/octet-stream, attachment' } } }
   },
   '/audit-log': {
     get: { tags: ['Audit'], summary: 'Read the audit log', ...admin, parameters: [
@@ -330,7 +330,7 @@ export const paths: Record<string, Record<string, unknown>> = {
       { name: 'action', in: 'query', schema: { type: 'string' }, description: 'One of the closed set returned in `actions`' },
       { name: 'resourceId', in: 'query', schema: { type: 'string' } },
       { name: 'userId', in: 'query', schema: { type: 'string' } }
-    ], description: 'Newest first. There is no endpoint that writes or deletes an entry.', responses: { ...admin.responses, 200: json({ type: 'object', properties: { entries: { type: 'array', items: { type: 'object' } }, pagination: { $ref: '#/components/schemas/Pagination' }, actions: { type: 'array', items: { type: 'string' } } } }) } }
+    ], description: "Entries filed under the caller's organization, and only those — filters narrow within it. Events that belong to no organization (an invite, a failed login for an unknown address) are in no admin's view. Newest first. There is no endpoint that writes or deletes an entry.", responses: { ...admin.responses, 200: json({ type: 'object', properties: { entries: { type: 'array', items: { type: 'object' } }, pagination: { $ref: '#/components/schemas/Pagination' }, actions: { type: 'array', items: { type: 'string' } } } }) } }
   },
 
   '/webhooks/stripe': {

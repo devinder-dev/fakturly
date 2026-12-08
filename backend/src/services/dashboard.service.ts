@@ -75,16 +75,19 @@ function monthKey(date: Date): string {
   return `${year}-${month}`
 }
 
-export async function getAdminDashboard(now: Date = new Date()): Promise<AdminDashboard> {
+export async function getAdminDashboard(
+  organizationId: string,
+  now: Date = new Date()
+): Promise<AdminDashboard> {
   const from = startOfMonthStockholm(now, MONTHS_SHOWN - 1)
 
   // Independent queries, so they run concurrently. Four sequential round
   // trips would be four times the latency for no reason.
   const [outstanding, overdue, rawMonths, topClients] = await Promise.all([
-    dashboardRepository.sumOutstanding(),
-    dashboardRepository.sumOverdue(),
-    dashboardRepository.sumByMonth(from),
-    dashboardRepository.topClientsByOutstanding(TOP_CLIENTS)
+    dashboardRepository.sumOutstanding(organizationId),
+    dashboardRepository.sumOverdue(organizationId),
+    dashboardRepository.sumByMonth(organizationId, from),
+    dashboardRepository.topClientsByOutstanding(organizationId, TOP_CLIENTS)
   ])
 
   // Zero-fill. The database only returns months that had activity.

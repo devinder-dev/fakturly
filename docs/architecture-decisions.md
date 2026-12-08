@@ -1442,10 +1442,55 @@ cross-tenant test suite with a coverage guard (later).
   the customer portal in phase 3**. A draft was never issued, so it is not
   yet an invoice to anyone but its seller.
 
-**Not safe to deploy on its own:** after phase 2, aggregates are still
-unscoped: the dashboard, the aging, VAT and SIE reports, and the audit-log
-view read every organization's rows. Phase 3 closes that. No deploy between
-phases.
+**Phase 3 — scoped aggregates, the audit view, drafts, and a guard:**
+
+- **Every aggregate takes `organizationId` first**, like every other tenant
+  read: the dashboard (including its one raw-SQL query, `sumByMonth`, which
+  an ORM extension would not have seen), the aging, VAT and SIE reports, and
+  the audit-log view. An aggregate names no row, so no "is this row mine?"
+  check ever ran on it; an unscoped `SUM` is every company's money on one
+  admin's screen. The SIE file's `#FNAMN`/`#ORGNR` now name the caller's
+  organization; the PDFs and emails follow in phase 4.
+- **The audit view filters on `organizationId` and nothing else**, as phase
+  2 required. The query-string filters (`action`, `userId`, `resourceId`)
+  only narrow within it, so another organization's ids match nothing — an
+  empty page, not a refusal. Rows filed under no organization (invites,
+  failed logins for unknown addresses, a customer's own actions) are in no
+  admin's view; they are the operator's, in the database. Accepted cost: an
+  admin cannot see in the log that an invite went out. Phase 5's clients
+  page shows "inbjudan ej accepterad" from a boolean instead.
+- **Customers never see a DRAFT** (owner's decision). The rule is a `NOT`
+  condition, not `status: { not: 'DRAFT' }`: the portal list spreads the
+  query string's `status` over its scope, and a `status` key there would
+  have replaced the rule — `?status=DRAFT` would have brought the drafts
+  back. A draft answers 404 exactly like an id that never existed.
+- **The isolation suite, part 2**, reads each aggregate as organization B,
+  lets A issue, overdue and get paid for invoices, and reads it again: B's
+  answer must be deep-equal, and A's must have moved (or the test measured
+  nothing). It also checks that every row in B's answer is B's. Each scoping
+  condition was removed in turn — the five dashboard queries, the four
+  report queries, the SIE header, the audit filter, the draft rule both
+  ways, and the forbidden "my organization's rows *or* my staff's" audit
+  filter — and each removal failed at least one test. The first run of that
+  exercise let the unscoped overdue sum through: A's activity had no overdue
+  invoice. It has one now.
+- **A coverage guard.** `registeredRoutes()` moved from the OpenAPI test to
+  `tests/helpers.ts`, and the isolation suite asserts that every registered
+  route is in one of its tables, covered by a named test, or listed with a
+  written reason it holds no tenant data (health, auth on the caller's own
+  session, docs, the deliberately cross-tenant Stripe webhook). A new route
+  fails CI until it has a cross-tenant test or a reason a reviewer can
+  judge. A second test fails on an entry that names no real route.
+- **Found while doing it:** the backend typecheck covers `src/` only, so
+  "the compiler finds every caller" of a changed signature is true for the
+  application, not for the tests. The test callers of the changed services
+  were found with grep. A typechecked test config is worth adding on its
+  own branch.
+
+**Not safe to deploy on its own:** after phase 3 every read and write is
+scoped, but a second organization's invoices still print the seller from
+`env.COMPANY_*` — its PDFs and emails name the wrong company.
+Phase 4 closes that. No deploy between phases.
 
 **Checklist for every future tenant table** (each one, every time):
 `organizationId` NOT NULL · composite foreign key to its tenant parent ·
