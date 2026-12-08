@@ -1,6 +1,6 @@
 // reminders.test.ts — the statutory reminder fee, charged once.
 
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
+import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
 import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
@@ -164,5 +164,57 @@ describe('POST /invoices/:id/reminder', () => {
     await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)
     const entry = await prisma.auditLog.findFirst({ where: { action: 'REMINDER_SENT', resourceId: invoice.id } })
     expect(entry).not.toBeNull()
+  })
+})
+
+describe('🏁 paid while the reminder is on its way', () => {
+  // The service checks the status, then writes. If the customer pays in
+  // between, both writes must refuse by themselves (each guards on
+  // SENT/OVERDUE in its WHERE) and the service must send nothing. spyOn puts
+  // the payment exactly into that gap, so the race happens every run.
+
+  test('markReminderSent refuses an invoice that is no longer outstanding', async () => {
+    const invoice = await issue()
+    await asAdmin()('POST', `/invoices/${invoice.id}/reminder`) // the one fee
+    await invoiceRepository.markPaid(organizationId, invoice.id, {
+      stripePaymentId: `pi_rem_direct_${suffix}`,
+      amountOre: invoice.grossTotalOre + REMINDER_FEE_ORE
+    })
+    const before = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+
+    expect(await invoiceRepository.markReminderSent(organizationId, invoice.id, new Date())).toBe(false)
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).reminderSentAt).toEqual(
+      before.reminderSentAt
+    )
+  })
+
+  test('422 like any paid invoice — no fee, no stamp, no email, no audit row', async () => {
+    const invoice = await issue()
+    const realCharge = invoiceRepository.chargeReminderFee
+    const spy = spyOn(invoiceRepository, 'chargeReminderFee').mockImplementation(async (...args) => {
+      // The customer pays right now: after the service's status check,
+      // before either reminder write.
+      await invoiceRepository.markPaid(organizationId, invoice.id, {
+        stripePaymentId: `pi_rem_race_${suffix}`,
+        amountOre: invoice.grossTotalOre
+      })
+      return realCharge(...args)
+    })
+
+    try {
+      const res = await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)
+      expect(res.statusCode).toBe(422)
+      expect(res.json().error.message).toBe('En faktura med status PAID kan inte påminnas')
+    } finally {
+      spy.mockRestore()
+    }
+
+    const after = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+    expect(after.reminderFeeOre).toBe(0)
+    expect(after.reminderSentAt).toBeNull()
+    expect(await prisma.transaction.count({ where: { invoiceId: invoice.id, type: 'REMINDER_FEE_ADDED' } })).toBe(0)
+    expect(await prisma.auditLog.count({ where: { action: 'REMINDER_SENT', resourceId: invoice.id } })).toBe(0)
+    const queued = await getEmailQueue().getJobs(['waiting', 'delayed'])
+    expect(queued.some((job) => job.data.invoiceId === invoice.id && job.data.kind === 'payment-reminder')).toBe(false)
   })
 })

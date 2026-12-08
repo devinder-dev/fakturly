@@ -201,6 +201,16 @@ export async function login(
     })
   }
 
+  // A login can only know a password its owner chose: provisioning stores a
+  // random one that is never sent anywhere. So a successful check here means
+  // the login IS activated, and a NULL passwordSetAt is wrong — a backfill
+  // that missed, a row written by hand. Left alone, the next seller to add
+  // this customer would send an invite instead of "log in as usual". One
+  // write, on the first such login only; LOGIN_SUCCESS below is the record.
+  if (user.passwordSetAt === null) {
+    await userRepository.markPasswordSetIfUnset(user.id, new Date())
+  }
+
   const result = await issueTokenPair(user, createTokenFamilyId(), context)
 
   await record({

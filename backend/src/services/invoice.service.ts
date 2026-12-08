@@ -396,6 +396,9 @@ export async function issueCreditNote(
 // Reminders
 // ─────────────────────────────────────────────────────────────
 
+const notRemindable = (status: string) =>
+  new BusinessRuleError(`En faktura med status ${status} kan inte påminnas`)
+
 export type ReminderOutcome = {
   invoice: InvoiceRecord
   /** True when this reminder charged the statutory fee. */
@@ -430,7 +433,7 @@ export async function sendReminder(
   }
 
   if (invoice.status !== 'SENT' && invoice.status !== 'OVERDUE') {
-    throw new BusinessRuleError(`En faktura med status ${invoice.status} kan inte påminnas`)
+    throw notRemindable(invoice.status)
   }
 
   const now = new Date()
@@ -445,10 +448,14 @@ export async function sendReminder(
   if (updated) {
     feeCharged = true
   } else {
-    // Already charged once. Just record that another reminder went out.
-    await invoiceRepository.markReminderSent(actor.organizationId, invoiceId, now)
+    // Already charged once — or no longer outstanding: both writes guard on
+    // SENT/OVERDUE, so an invoice paid or credited since the check above
+    // matches neither. Then answer exactly what a request arriving a moment
+    // later would get, and send nothing: no email, no audit row.
+    const marked = await invoiceRepository.markReminderSent(actor.organizationId, invoiceId, now)
     updated = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
     if (!updated) throw new NotFoundError('Fakturan')
+    if (!marked) throw notRemindable(updated.status)
   }
 
   await record({

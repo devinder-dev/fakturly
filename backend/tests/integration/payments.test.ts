@@ -4,7 +4,7 @@
 // scheme Stripe uses. So the signature path — including rejection — is really
 // exercised, rather than skipped until production.
 
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
+import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
 import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
@@ -20,6 +20,8 @@ import {
   prisma
 } from '../helpers.ts'
 import { signStubPayload } from '../../src/lib/stripe.ts'
+import * as stripe from '../../src/lib/stripe.ts'
+import * as invoiceRepository from '../../src/repositories/invoice.repository.ts'
 import { VatRate } from '../../src/lib/money.ts'
 
 let app: FastifyInstance
@@ -172,6 +174,44 @@ describe('POST /invoices/:id/payment-link', () => {
       where: { action: 'PAYMENT_LINK_CREATED', resourceId: invoice.id }
     })
     expect(entry?.userId).toBe(adminId)
+  })
+
+  test('🏁 paid while the link is being made: 422, the payment reference survives, the new link dies', async () => {
+    // The service checks the status, asks Stripe for a session, then stores
+    // its id — in the column where markPaid stores the PAYMENT's id. spyOn
+    // puts a payment into that gap. Unguarded, the store would overwrite the
+    // only reference to the money that just arrived.
+    const invoice = await makeInvoice()
+    const paymentId = `pi_race_${suffix}`
+    const realAttach = invoiceRepository.attachCheckoutSession
+    const attach = spyOn(invoiceRepository, 'attachCheckoutSession').mockImplementation(async (...args) => {
+      await invoiceRepository.markPaid(organizationId, invoice.id, {
+        stripePaymentId: paymentId,
+        amountOre: invoice.grossTotalOre
+      })
+      return realAttach(...args)
+    })
+    const expire = spyOn(stripe, 'expireCheckoutSession')
+
+    try {
+      const res = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+      expect(res.statusCode).toBe(422)
+
+      // The session made for this request is expired at once, so nobody
+      // can pay a settled invoice a second time through it.
+      const newSession = attach.mock.calls[0]![2]
+      expect(expire).toHaveBeenCalledWith(newSession)
+    } finally {
+      attach.mockRestore()
+      expire.mockRestore()
+    }
+
+    const after = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+    expect(after.status).toBe('PAID')
+    expect(after.stripePaymentId).toBe(paymentId)
+    expect(
+      await prisma.auditLog.count({ where: { action: 'PAYMENT_LINK_CREATED', resourceId: invoice.id } })
+    ).toBe(0)
   })
 })
 

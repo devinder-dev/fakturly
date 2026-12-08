@@ -13,6 +13,7 @@ import {
 import { createOrganization } from '../../src/services/organization.service.ts'
 import { createOrganizationSchema } from '../../src/validators/organization.validator.ts'
 import { ConflictError } from '../../src/lib/errors.ts'
+import { luhnCheckDigit } from '../../src/lib/ocr.ts'
 import { Prisma } from '../../src/generated/prisma/client.ts'
 
 const suffix = uniqueSuffix()
@@ -43,8 +44,15 @@ async function postgresError(run: () => Promise<unknown>) {
   throw new Error('Expected the database to refuse this, but it succeeded')
 }
 
-/** Ten random digits, as the operator might type them — no dash. */
-const randomOrgDigits = () => String(randomInt(0, 10_000_000_000)).padStart(10, '0')
+/**
+ * A random but VALID organisationsnummer, as the operator might type it — no
+ * dash. The validator checks the Luhn digit and that the third digit is at
+ * least 2, so random digits would fail nine times in ten.
+ */
+const randomOrgDigits = () => {
+  const body = `${randomInt(10, 100)}${randomInt(2, 10)}${String(randomInt(0, 1_000_000)).padStart(6, '0')}`
+  return `${body}${luhnCheckDigit(body)}`
+}
 
 /** `orgNumber` exactly as typed; the VAT number is built from its digits. */
 const validInput = (orgNumber: string) =>

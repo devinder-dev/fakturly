@@ -90,7 +90,18 @@ export async function createPaymentLink(
     await expireCheckoutSession(invoice.stripePaymentId)
   }
 
-  await invoiceRepository.attachCheckoutSession(actor.organizationId, invoice.id, session.id)
+  const attached = await invoiceRepository.attachCheckoutSession(
+    actor.organizationId,
+    invoice.id,
+    session.id
+  )
+  if (!attached) {
+    // Paid or credited between the checks above and now (the write guards
+    // on SENT/OVERDUE). The link we just made must never be payable: a
+    // second payment for a settled invoice is money we would have to refund.
+    await expireCheckoutSession(session.id)
+    throw new BusinessRuleError('Fakturan kan inte längre betalas')
+  }
 
   await record({
     action: AuditAction.PAYMENT_LINK_CREATED,

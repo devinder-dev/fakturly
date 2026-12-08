@@ -1363,7 +1363,10 @@ cross-tenant test suite with a coverage guard (later).
     moving every provisioning email (the invite, the customer-added email
     with and without its portal link) onto the BullMQ queue would close the
     gap completely. The request would then do identical work in every case,
-    at the cost of invites becoming asynchronous.
+    at the cost of invites becoming asynchronous. The same move hides a
+    second thing the timing tells: for another seller's customer, whether
+    they ever accepted their invite (a pending login gets a fresh invite and
+    its token write, an activated one the customer-added email).
   - *Cascades into append-only rows.* Every foreign key to `Organization` is
     now `ON UPDATE RESTRICT`, not Prisma's default `CASCADE`. An
     organization's id never changes, and if it ever did, it must not
@@ -1392,6 +1395,41 @@ cross-tenant test suite with a coverage guard (later).
     scoped write is now also called directly with the wrong organization and
     must match nothing and change nothing. Removing the organization from
     `markSent` or `chargeReminderFee` fails those tests.
+- **Round-3 review** (low findings, fixed at the start of phase 3):
+  - *A wrong NULL corrects itself.* A successful login sets
+    `passwordSetAt` if it is still NULL: provisioning stores a random
+    password that is never sent, so a login that knows its password chose
+    it. One conditional write (`WHERE "passwordSetAt" IS NULL`), on the
+    first such login only.
+  - *Repeat reminders and checkout links guard on the status too.*
+    `markReminderSent` and `attachCheckoutSession` now match only an
+    outstanding (SENT/OVERDUE) invoice, and the services act on their
+    result: a reminder for an invoice paid a moment ago answers 422 and
+    sends nothing; a checkout link made as the old one was paid is expired
+    at once, and the payment's id (same column) is no longer overwritten.
+    Both races are forced in tests with `spyOn`.
+  - *A credit note writes before it reads.* The cancelling `updateMany` is
+    now the first statement, so the direct wrong-organization test reaches
+    it (and fails without its `organizationId`), and the fees to waive are
+    read under the row lock the update holds — read before it, a late fee
+    committed in between would have been missed and the ledger would not
+    sum to zero.
+  - *The organisationsnummer is checked, not just shaped:* the validator
+    uses `isValidOrganisationsnummer` (Luhn, third digit ≥ 2) from ADR 57's
+    `lib/personnummer.ts`. The stored form and the database CHECK are
+    unchanged. A sole trader, whose number is a personnummer, cannot be a
+    tenant yet.
+  - *A second seller's invite voids the first seller's link.* Accepted: the
+    newer link sets the password of the same login, which then reaches both
+    sellers. What makes it confusing is that the email does not say who is
+    inviting; phase 4 names the seller in invite emails and adds a
+    "resend invite" for a customer who has not yet chosen a password.
+  - *A migration was edited after it was applied.* `tenant_scoped_data`
+    (the staff-only audit backfill above) was changed in place during the
+    phase 2 review. Allowed only because phase 2 had never left this
+    branch: the one database that had applied it was rebuilt. Once a
+    migration has run anywhere else it is frozen (Prisma checksums it, and
+    production has recorded it), and a fix is a new migration.
 - **A rule for phase 3's audit view:** it must filter on `organizationId`
   and nothing else — never "rows whose user is one of my staff". An invite's
   row is filed under no organization but carries the inviting admin's

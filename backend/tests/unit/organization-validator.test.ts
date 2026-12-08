@@ -2,6 +2,8 @@
 // Swedish identifiers. No database: these are pure functions.
 
 import { describe, test, expect } from 'bun:test'
+import Fastify from 'fastify'
+import errorHandler from '../../src/plugins/errorHandler.ts'
 import {
   createOrganizationSchema,
   orgNumberSchema,
@@ -27,6 +29,44 @@ describe('organisationsnummer', () => {
 
   test.each(['556677-889', '55667788990', '55667A-8899', ''])('%p is rejected', (input) => {
     expect(orgNumberSchema.safeParse(input).success).toBe(false)
+  })
+
+  // The check is lib/personnummer.ts's (Luhn + third digit ≥ 2), shared
+  // with every other Swedish identifier — not a format regex of our own.
+  test('the demo company\'s number passes, however it is written', () => {
+    for (const written of ['559123-4561', '5591234561', '559123 4561']) {
+      expect(orgNumberSchema.parse(written)).toBe('559123-4561')
+    }
+  })
+
+  test.each([
+    ['559123-4562', 'a well-formed number with the wrong check digit'],
+    ['559213-4561', 'two digits swapped'],
+    ['640823-3234', 'a valid PERSONNUMMER — its third digit is a month, below 2']
+  ])('%p is rejected: %s — one message, not a pile', (input) => {
+    expect(orgNumberSchema.safeParse(input).error?.issues.map((issue) => issue.message)).toEqual([
+      'Ogiltigt organisationsnummer'
+    ])
+  })
+
+  test('🔑 a wrong check digit is a 400, through the real error handler', async () => {
+    // No HTTP route creates or edits an organization yet (PATCH
+    // /organization comes with the settings page). So: the app's own error
+    // handler, and a route that parses the schema like every route does.
+    const app = Fastify()
+    await app.register(errorHandler)
+    app.post('/organisation', async (request) => createOrganizationSchema.parse(request.body))
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/organisation',
+      payload: { ...base, orgNumber: '559123-4562' }
+    })
+    await app.close()
+
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('VALIDATION_ERROR')
+    expect(res.json().error.details).toEqual([{ field: 'orgNumber', message: 'Ogiltigt organisationsnummer' }])
   })
 })
 

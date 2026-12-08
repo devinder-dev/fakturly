@@ -386,3 +386,44 @@ describe('audit trail', () => {
     expect(entry!.email).toBe(ghost)
   })
 })
+
+describe('🔑 a login proves its password was chosen', () => {
+  // Provisioning stores a random password that is never sent anywhere, so a
+  // successful login means the owner chose one. A NULL passwordSetAt on such
+  // a login is wrong (a backfill that missed), and it must correct itself:
+  // otherwise the next seller to add this customer sends a fresh invite,
+  // which voids nothing useful and confuses someone who already has a login.
+  const wrongNull = () => prisma.user.update({ where: { id: userId }, data: { passwordSetAt: null } })
+  const passwordSetAt = async () =>
+    (await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { passwordSetAt: true } }))
+      .passwordSetAt
+
+  test('a successful login fills in a missing passwordSetAt', async () => {
+    await wrongNull()
+    const before = Date.now()
+
+    expect((await login()).statusCode).toBe(200)
+
+    const filled = await passwordSetAt()
+    expect(filled).not.toBeNull()
+    expect(filled!.getTime()).toBeGreaterThanOrEqual(before - 1000)
+  })
+
+  test('…once: a later login never moves the date', async () => {
+    await wrongNull()
+    await login()
+    const first = await passwordSetAt()
+
+    await login()
+    expect(await passwordSetAt()).toEqual(first)
+  })
+
+  test('a FAILED login does not — it proves nothing', async () => {
+    await wrongNull()
+
+    expect((await login(EMAIL, 'helt fel lösenord här')).statusCode).toBe(401)
+    expect(await passwordSetAt()).toBeNull()
+
+    await login() // leave the account activated for anything after this
+  })
+})

@@ -191,6 +191,9 @@ describe('🏢 every scoped write refuses the wrong organization by itself', () 
       null
     ],
     [
+      // The cancelling updateMany is the function's FIRST statement, so this
+      // reaches it: without its organizationId the update cancels A's
+      // invoice, the scoped read after it throws, and this test fails.
       'createCreditNote',
       () =>
         invoiceRepository.createCreditNote(orgB, {

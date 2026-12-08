@@ -17,6 +17,9 @@ export type AuthUser = {
    *  always minted from this row, never copied from an older token. Null for
    *  a customer login, which belongs to no organization (ADR 56). */
   organization: { id: string; name: string } | null
+  /** When the owner chose a password; null while a provisioned login is
+   *  still pending. Login uses it to correct a wrong NULL (see login()). */
+  passwordSetAt: Date | null
 }
 
 const authUserSelect = {
@@ -24,7 +27,8 @@ const authUserSelect = {
   email: true,
   password: true,
   role: true,
-  organization: { select: { id: true, name: true } }
+  organization: { select: { id: true, name: true } },
+  passwordSetAt: true
 } as const
 
 /**
@@ -64,6 +68,22 @@ export async function setChosenPassword(userId: string, passwordHash: string): P
     where: { id: userId },
     data: { password: passwordHash, passwordSetAt: new Date() }
   })
+}
+
+/**
+ * Records that a login is activated, unless it already is. True when this
+ * call wrote it.
+ *
+ * For login() only, which has just proved the caller knows the password.
+ * The condition is in the WHERE, not checked beforehand: two logins at once
+ * write it once, and a date that is already there is never moved.
+ */
+export async function markPasswordSetIfUnset(userId: string, at: Date): Promise<boolean> {
+  const updated = await prisma.user.updateMany({
+    where: { id: userId, passwordSetAt: null },
+    data: { passwordSetAt: at }
+  })
+  return updated.count > 0
 }
 
 /**

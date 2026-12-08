@@ -12,6 +12,10 @@
 
 import { z } from 'zod'
 import { emailSchema } from './auth.validator.ts'
+import {
+  isValidOrganisationsnummer,
+  normalizeOrganisationsnummer
+} from '../lib/personnummer.ts'
 
 const stripSpacesAndDashes = (value: string) => value.replace(/[\s-]/g, '')
 
@@ -32,9 +36,15 @@ const requiredText = (missing: string, wrongType: string) => ({
 /**
  * Organisationsnummer: ten digits, stored as NNNNNN-NNNN.
  *
- * Format only for now. The tenth digit is a Luhn check digit; verifying it
- * belongs with the other Swedish identifier checks in lib/, and is adopted
- * here once that lands. Until then a typo in the last digit gets through.
+ * The check itself is lib/personnummer.ts's, shared with every other Swedish
+ * identifier: the Luhn check digit (catches a mistyped digit and most swapped
+ * pairs) and a third digit of at least 2 (where a personnummer has a month,
+ * so the two can never be confused). Only the spelling is decided here:
+ * spaces and dashes anywhere are dropped first, so "559123 4561" passes too.
+ *
+ * Consequence: a sole trader (enskild firma), whose business number IS the
+ * owner's personnummer, cannot be a tenant. Fine for the limited companies
+ * Fakturly sells to today; accepting both is a deliberate change for later.
  */
 export const orgNumberSchema = z
   .string(requiredText('Ange organisationsnummer', 'Ogiltigt organisationsnummer'))
@@ -42,7 +52,15 @@ export const orgNumberSchema = z
   .max(20, { message: 'Ogiltigt organisationsnummer' })
   .transform(stripSpacesAndDashes)
   .pipe(z.string().regex(/^\d{10}$/, { message: 'Ogiltigt organisationsnummer' }))
-  .transform((digits) => `${digits.slice(0, 6)}-${digits.slice(6)}`)
+  // A pipe of its own: Zod 4 runs every check on a string even after one
+  // failed, so in one pipe "123" would get the same message twice.
+  .pipe(z.string().refine(isValidOrganisationsnummer, { message: 'Ogiltigt organisationsnummer' }))
+  // Runs only when the pipes above passed. If that ever changed, normalize
+  // throws a 400 ValidationError with the same message — never a bad value.
+  .transform((input) => {
+    const digits = normalizeOrganisationsnummer(input)
+    return `${digits.slice(0, 6)}-${digits.slice(6)}`
+  })
 
 /**
  * Momsregistreringsnummer: "SE" + the ten digits of the organisationsnummer +

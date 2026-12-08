@@ -414,8 +414,13 @@ export async function markPaidWithin(
 }
 
 /**
- * Stores the Stripe checkout session id on an invoice. False when no
- * invoice matched — including another organization's.
+ * Stores the Stripe checkout session id on a payable invoice. False when no
+ * invoice matched: another organization's, or one that stopped being payable
+ * since the caller looked — paid or credited a moment ago.
+ *
+ * The status is in the WHERE because the column is shared: markPaid writes
+ * the PAYMENT's id into it. Without the guard, a link created just as the
+ * old one was paid would overwrite the only reference to that payment.
  */
 export async function attachCheckoutSession(
   organizationId: string,
@@ -423,7 +428,7 @@ export async function attachCheckoutSession(
   sessionId: string
 ): Promise<boolean> {
   const updated = await prisma.invoice.updateMany({
-    where: { id, organizationId },
+    where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
     data: { stripePaymentId: sessionId }
   })
   return updated.count > 0
@@ -486,12 +491,9 @@ export async function createCreditNote(
   const original = { id_organizationId: { id: data.originalId, organizationId } }
 
   return prisma.$transaction(async (tx) => {
-    const before = await tx.invoice.findUnique({
-      where: original,
-      select: { lateFeeOre: true, reminderFeeOre: true, invoiceNumber: true }
-    })
-    if (!before) return null
-
+    // The guarded write comes FIRST, so it is the only gate: another
+    // organization's id, a draft, or an invoice paid or credited a moment
+    // ago all stop here, and nothing else in this function runs.
     const cancelled = await tx.invoice.updateMany({
       where: {
         id: data.originalId,
@@ -502,6 +504,15 @@ export async function createCreditNote(
       data: { status: 'CREDITED' }
     })
     if (cancelled.count === 0) return null
+
+    // Read the fees AFTER the write, under the row lock it now holds. Read
+    // before it, a late fee the overdue job committed in between would be
+    // missed: the UPDATE re-checks its WHERE (OVERDUE still matches), but no
+    // LATE_FEE_WAIVED row would be written and the ledger would not sum to 0.
+    const before = await tx.invoice.findUniqueOrThrow({
+      where: original,
+      select: { lateFeeOre: true, reminderFeeOre: true, invoiceNumber: true }
+    })
 
     const creditNote = await tx.invoice.create({
       data: {
@@ -628,7 +639,10 @@ export async function chargeReminderFee(
 
 /**
  * A repeat reminder: the timestamp moves, no fee is added. False when no
- * invoice matched — including another organization's.
+ * invoice matched: another organization's, or one that is no longer
+ * outstanding — paid or credited since the caller looked. The same status
+ * guard as chargeReminderFee, so a reminder is never stamped on an invoice
+ * nobody owes anything on.
  */
 export async function markReminderSent(
   organizationId: string,
@@ -636,7 +650,7 @@ export async function markReminderSent(
   sentAt: Date
 ): Promise<boolean> {
   const updated = await prisma.invoice.updateMany({
-    where: { id, organizationId },
+    where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
     data: { reminderSentAt: sentAt }
   })
   return updated.count > 0
