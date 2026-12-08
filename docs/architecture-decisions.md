@@ -1159,6 +1159,282 @@ working as designed; recorded because it will look like a flaky test next time.
 
 ---
 
+## 57. TOTP is hand-rolled on the RFC vectors; secrets we must read back are sealed with AES-256-GCM
+
+**Context:** wave 2 adds two-factor login for admins (TOTP), and later
+Fortnox OAuth tokens arrive. Unlike passwords and refresh tokens these must
+be *read back*, so they cannot be hashed — they must be encrypted, with the
+key outside the database.
+
+**Decision (`lib/totp.ts`):**
+
+- RFC 6238 TOTP on `node:crypto`: HMAC-SHA1, 6 digits, 30-second steps.
+  Every SHA1 vector from RFC 4226 App. D and RFC 6238 App. B is a test. The
+  SHA256/512 rows were generated with longer seeds than the text says
+  (erratum 2866), so only SHA1 is implemented.
+- `verifyTotp` accepts ±1 step (at most 2), compares **every** candidate
+  with `timingSafeEqual` (no early exit), and records the **highest**
+  matching step. A real collision is pinned in the tests: steps 59061240
+  and 59061241 both give `963181` under the RFC secret, so recording the
+  lower step would accept that code twice.
+- A step at or below `lastUsedStep` is `REPLAY`. The caller stores the step
+  with a **conditional** update (`WHERE lastUsedStep IS NULL OR
+  lastUsedStep < step`); a plain read → verify → write lets two parallel
+  submissions of one code both succeed.
+
+**Decision (`lib/secretBox.ts`):**
+
+- `v1:<iv>:<ciphertext>:<tag>`, base64url. The key id comes first, so keys
+  rotate: add `v2`, make it current, `needsReseal()` finds the old rows,
+  drop `v1` when none are left.
+- AAD is a **required**, non-empty argument (`totp-secret:user:<id>`), so a
+  sealed value copied into another row fails to open. It should also carry
+  an enrolment counter: otherwise an old secret restored from a backup
+  into the same row still opens.
+- Keys are 32-byte base64 strings from config, held as `KeyObject`s in a
+  closure — never a property, never in an error message (an id that fails
+  validation is not quoted, because a swapped env var puts the key there).
+
+**Traps, measured — version matters:**
+
+| Trap | Bun 1.3.14 | Bun 1.4.4 | Guard |
+|---|---|---|---|
+| A 4-byte prefix of the real tag decrypts without `authTagLength` | **yes** | rejected | `authTagLength: 16` **and** an exact 16-byte check |
+| `decipher.update()` returns plaintext before `final()` authenticates | yes | yes | nothing is returned before `final()` |
+| `Buffer.from(garbage, 'base64')` never throws | yes | yes | decode → re-encode must give the input back |
+| A lone surrogate (`'\uD800'`) encodes to the same bytes as U+FFFD | yes | yes | strings must round-trip through UTF-8 |
+
+The production image is `oven/bun:1.3-slim` while CI and local run 1.4 —
+so the first guard is load-bearing in production.
+
+**Why:** ~100 lines that every RFC vector checks, against a dependency
+(`otplib`) whose defaults we would still have to audit and which is
+stateless, so replay protection would be ours to write anyway. GCM ships in
+both `node:crypto` and WebCrypto; a test decrypts our output with WebCrypto.
+
+**Rejected:** `otplib`; hashing the TOTP secret (it must be used, not
+compared); AES-CBC + HMAC (two primitives to compose correctly instead of
+one AEAD); a KMS (no such service in a free-tier demo — envelope
+encryption is the upgrade path, and the key-id format already allows it).
+
+**Consequence:** wave 2 must rate-limit TOTP attempts (three valid codes
+in 10⁶ is brute-forceable unthrottled), use the conditional update, put an
+enrolment counter in the AAD, and run a re-seal job before removing a key.
+Random 96-bit IVs allow 2³² seals per key (NIST SP 800-38D §8.3) — far
+beyond our volume, and rotation resets the count.
+
+---
+
+## 58. Personnummer are normalised once and found by an HMAC, never stored as a hash
+
+**Context:** BankID login (wave 2) returns a personnummer and must find the
+user it belongs to. A personnummer is sensitive: dataskyddslagen 3 kap.
+10 § allows processing without consent only when "klart motiverat med
+hänsyn till … vikten av en säker identifiering". Secure login is that reason.
+
+**Decision (`lib/personnummer.ts`):**
+
+- Every written form is normalised to 12 digits. A 10-digit number's
+  century comes from the separator and the **Stockholm calendar year**
+  (folkbokföringslagen 18 §: '+' "det år en person fyller 100 år"), never
+  from a UTC clock.
+- Samordningsnummer (day + 60) are accepted with `birthDate: null` when
+  Skatteverket issued them with month 00, day 00 or an impossible date —
+  192 of its 4 088 published test samordningsnummer. A personnummer must
+  carry a real date (all 43 895 test personnummer do). A network test
+  parses both data sets.
+- The stored lookup key is `HMAC-SHA256(pepper, 'fakturly:personnummer:v1:'
+  + normalised)`, pepper ≥ 32 bytes, kept outside the database. A pinned
+  test vector guards the format: changing it would silently orphan every
+  stored key.
+- Never logged (errors carry a reason code, never the digits). Digit 9 is
+  never read as gender: a legal change of sex gives a **new** personnummer,
+  so wave 2 needs an admin re-link path.
+
+**Why:** there are only ~10⁸ personnummer, so `SHA-256(personnummer)` is
+reversed completely by trying them all. An HMAC under a secret pepper
+cannot be enumerated from a database dump alone. It is deterministic, so a
+unique index works.
+
+**Rejected:** plain SHA-256 (enumerable); Argon2 (a lookup needs a
+deterministic key, and a slow hash over 10⁸ inputs is slowed, not stopped,
+while every login pays the cost); storing the plaintext (a breach exposes
+every customer's identity number); rejecting incomplete samordningsnummer
+(locks out people Skatteverket has issued a number to).
+
+**Consequence:** the pepper cannot be rotated from the keys alone — that
+needs the plaintext (sealed with ADR 57) or a re-link. If the pepper leaks
+**together with** the database, the protection is gone; its secrecy is the
+whole design.
+
+---
+
+## 59. Two edges, built to their primary sources: the BgMax parser and the BankID mTLS client
+
+**Context:** wave 2 turns uploaded Bankgirot files into payments and lets
+people log in with BankID. Both are places where an outside format or
+service meets money or identity. Each is a library built in wave 1 with no
+database, and is wired up in wave 2.
+
+**Decision — BgMax (`lib/bgmax.ts`):**
+
+- Field positions come from Bankgirot's technical manual (October 2023).
+  One test file is typed by hand, column by column, from the manual's
+  tables, with a different non-zero value in every field. The builder and
+  the parser share one reading of the manual, so this is the check that
+  reading is right.
+- **Strict where dirt changes meaning.** A tab is fatal (owner decision): it
+  moves every later column, and Bankgirot's own example has one. Amounts
+  must be exactly 18 digits, go through BigInt and must be at most
+  `MAX_SAFE_INTEGER`, and deposit sums are computed in BigInt. Only SEK,
+  and only layout `BGMAX` version `01` (a new version may move fields).
+- **Lenient where it does not.** Identifiers and the deposit account are
+  trimmed: the official examples break zero-fill. An unreadable account is
+  a warning, because nothing uses it.
+- **Never throws on content.** Errors have line numbers and Swedish
+  messages. The parser stops after the first pass that finds errors
+  (bytes, then lines, records, totals), so one fault is reported once.
+  The byte pass runs in this order:
+  1. `MAX_BYTES` (~16 MB), before anything reads the content;
+  2. the encoding check, which may trial-decode the bytes as UTF-8 — at
+     most `MAX_BYTES` of them, thanks to step 1;
+  3. `MAX_LINES` (200 000), counted on the raw bytes before the text is split.
+
+  Lines are never padded into copies: a 2 MiB upload of line endings once
+  cost ~470 MB.
+- **Cross-checks:**
+  - each deposit equals payments minus deductions
+  - the record counts, and the end-record totals (TK23 counts with TK22)
+  - deposit serials are unique per bankgiro and year
+  - every extra reference carries its payment's sender bankgiro and BGC serial
+- **Reported, not refused** (owner decisions):
+  - subtotals that do not add up (`subtotalsBalanced`)
+  - a deposit dated after the file was written (`SUSPICIOUS_DATE`)
+- **Not a key:** the BGC serial. Bankgirot's own example gives one serial to
+  two payers. Wave 2 keys a payment on bankgiro, deposit serial and position
+  instead (D9). All five official files carry test marker `P`, so the marker
+  cannot recognise them.
+- **Encoding:** the manual names none; the files are Latin-1. They are
+  decoded with Buffer `latin1`, because `TextDecoder('iso-8859-1')` is
+  windows-1252. UTF-8 and UTF-16 are refused.
+
+**Decision — BankID (`lib/bankid.ts`, `lib/bankidCertificates.ts`):**
+
+- RP API v6.0 over **mutual TLS with native `fetch`**:
+  - The base URL is fixed per environment, looked up with `Object.hasOwn`
+    (an environment named `constructor` must not find a prototype member
+    and an undefined CA, which would mean the system store).
+  - Only BankID's own TLS root for that environment is trusted. BankID:
+    "use the issuer of the certificate as trusted root". The root is pinned
+    as PEM text in `bankidCertificates.ts`, and **no config can change it**:
+    there is no CA option. Its SHA-256 fingerprint is checked **by a test,
+    not at runtime** — the test computes it from the PEM and compares it
+    with a value written out in the test itself.
+  - `redirect: 'error'`, so our certificate never follows a redirect.
+  - A 10-second timeout (ADR 51).
+  - The content type is exactly `application/json`: `; charset=utf-8` is a 415.
+- **Configuration fails at boot**, not at the first login:
+  - **The runtime:** `createFetchTransport` throws on Bun below 1.4.3
+    (`assertSafeBunVersion`, bun#43684), so no live client can exist on a
+    runtime that leaks its certificate. A pre-release of 1.4.3 counts as
+    older, and a runtime that is not Bun at all is refused too: Node's
+    `fetch` ignores the `tls` option.
+  - The key is decrypted with `createPrivateKey`. A wrong passphrase
+    otherwise surfaces later as a misleading `FailedToOpenSocket`.
+  - `checkPrivateKey` confirms the key belongs to the certificate.
+  - The certificate's validity dates are checked.
+- **Answers:**
+  - JSON is parsed only when the content type says so. Without a client
+    certificate the answer is nginx's HTML 403.
+  - Every body is checked with Zod.
+  - `hintCode` and `errorCode` are open strings. BankID adds both "without
+    prior notice", and unknown fields are dropped rather than fatal.
+  - Errors never carry a response body; a schema failure names field paths.
+- **Retrying:** only 503 `maintenance`, plus a `/collect` that got no answer.
+  BankID says "Don't automatically retry" for 408 and 500.
+- **QR codes:** the HMAC key is the secret's *text*. BankID's own worked
+  example is pinned for 0, 1 and 2 seconds. The secret never leaves the
+  server.
+- **User messages:** BankID's RFA texts verbatim, except one typo in
+  RFA15 (B) ("gitligt"). All 22 are pinned word for word by a table test.
+  For RFA17 the (A)/(B) choice is ours, because no rule is published:
+  (B) "couldn't read the QR code" in the QR flow, (A) on the same device.
+  RFA15's texts name their device themselves — see the wave-2 note below.
+- **The stub is a transport.** It gives the same statuses and bodies the
+  live test server gave, so it runs through the same parsing as production:
+  - 400 "No such order" after `/cancel` and after an order ends (not
+    `failed/cancelled`)
+  - `startFailed` after 30 s, but only while the order is still
+    `outstandingTransaction`: once it has reported `userSign`, the user is
+    in the app and time no longer fails it
+  - Live tests (network-gated) pin those behaviours.
+
+**Measured runtime behaviour (2026-12-07):**
+
+| | Bun 1.3.14 | Bun 1.4.4 |
+|---|---|---|
+| mTLS to BankID's test server with `fetch` `tls` | works | works |
+| Client certificate sent to a server that **fails** verification (bun#43684) | **yes** | no |
+| `node:https` Agent ignores its TLS options (bun#23985 → #21643) | fixed since 1.3.7 | fixed |
+
+**Why:**
+
+- `fetch` with `tls` is Bun's documented mTLS path.
+- Pinning BankID's roots means no public CA can vouch for `appapi2.bankid.com`.
+- A stub at the transport level cannot drift from the parser it feeds.
+
+**Rejected:**
+
+- **BgMax:**
+  - guessing tab stops
+  - `TextDecoder('iso-8859-1')`
+  - refusing whole files over one payer's unbalanced subtotals
+  - using the BGC serial as an idempotency key
+- **BankID:**
+  - the system CA store
+  - `node:https` with an Agent (broken before 1.3.7, and one more moving part)
+  - a third-party BankID package holding our RP key (there is no official SDK)
+  - a hintCode enum (it breaks on the next new code)
+  - a stub written as a second client, which would drift
+
+**Consequence — required before BankID goes live in wave 2:**
+
+- **The API image (`oven/bun:1.3-slim`) must move to Bun ≥ 1.4.3.** On 1.3
+  a man-in-the-middle with any certificate receives our RP certificate. The
+  private key and the request do not leak. `tests/unit/bankid-tls-runtime.test.ts`
+  fails on 1.3.14 by design. CI runs the latest Bun, so it cannot catch the
+  image. Because of the runtime guard, the live client cannot even be built
+  on 1.3: if wave 2 wires it up before the image moves, the API fails at
+  boot instead of leaking. The Dockerfile change is a separate PR, and the
+  owner decides when.
+- `endUserIp` comes from `lib/clientIp.ts`, never a proxy's address.
+- **Same-device flows only** compare `completionData.device.ipAddress` with
+  it (session fixation), after normalising `::ffff:a.b.c.d`. In the QR flow
+  it is the phone's address. They also use `returnUrl` with a nonce, on an
+  origin in `allowedReturnOrigins`, not the deprecated `redirect`.
+- **hintCode `started` → RFA15 (A) in the desktop program, RFA15 (B) on a
+  phone.** BankID's own texts say so: (A) "på den här datorn … sätt in
+  kortet i kortläsaren", (B) "på den här enheten". The library shows (B)
+  for now; only the login UI knows the device, so wave 2 passes it in and
+  adds the (A) text. That text has a typo of its own on BankID's page: no
+  space in "datorn.Om".
+- `env.ts` refuses the BankID stub when `NODE_ENV=production` (as ADR 35
+  does for Stripe and Resend). With the stub on, anyone logs in as whoever
+  the stub identity maps to. Decide explicitly what `DEMO_MODE` does.
+- The `orderRef` comes from the server-side session, never the browser, and
+  a completion is handled once (a second collect is `invalidParameters`).
+  `BankIdOrder` holds `qrStartSecret`, so it is never sent to the browser.
+- A collect result is never logged: app.ts's redaction does not cover
+  `completionData.user`. Keep `completionData` (signature and OCSP
+  response) for audit. `risk` is allow-listed, not merely "not high".
+- A full login cannot be automated: BankID says "Testing can't be
+  automated". The stub covers e2e; a person with a test BankID covers the
+  real thing.
+- Dates to watch: the test RP certificate expires 2029-05-28, and both
+  TLS roots expire 2034-12-31.
+
+---
+
 ## Open decisions
 
 | Question | Status |
@@ -1167,4 +1443,4 @@ working as designed; recorded because it will look like a flaky test next time.
 | Superadmin role above ADMIN? | Undecided |
 | BullMQ dashboard for job monitoring? | Undecided |
 | Frontend protected-route guards | Done — `RequireAuth`, a usability control; the API is the security |
-| 2FA / BankID | Deferred — post-MVP |
+| 2FA / BankID | Libraries ready (ADRs 57–59); wired into login in wave 2 |
