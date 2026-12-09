@@ -145,11 +145,11 @@ export class ConflictError extends AppError {
 export class RateLimitError extends AppError {
   readonly retryAfterSeconds: number
 
-  constructor(retryAfterSeconds: number) {
+  constructor(retryAfterSeconds: number, message = 'För många försök. Försök igen senare.') {
     // retryAfterSeconds goes BOTH in the Retry-After header (the standard,
     // which HTTP clients understand automatically) and in the body (so a
     // frontend can render "try again in 42 seconds" without reading headers).
-    super('För många försök. Försök igen senare.', 429, 'RATE_LIMITED', {
+    super(message, 429, 'RATE_LIMITED', {
       details: { retryAfterSeconds }
     })
     this.retryAfterSeconds = retryAfterSeconds

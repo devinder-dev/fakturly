@@ -104,7 +104,7 @@ describe('momsregistreringsnummer', () => {
 
 describe('bankgiro', () => {
   test.each([
-    ['1234567', '123-4567'],
+    ['1234566', '123-4566'],
     ['5050-1055', '5050-1055'],
     ['50501055', '5050-1055']
   ])('%p is stored as %p', (input, stored) => {
@@ -113,6 +113,16 @@ describe('bankgiro', () => {
 
   test.each(['123456', '123456789', '12a-4567'])('%p is rejected', (input) => {
     expect(bankgiroSchema.safeParse(input).success).toBe(false)
+  })
+
+  // The last digit is a Luhn check digit. 123-4567 is the demo's
+  // deliberately unpayable number; 5050-1056 is a typo of a real one.
+  test.each(['123-4567', '5050-1056'])('%p is rejected: wrong check digit, one message', (input) => {
+    const result = bankgiroSchema.safeParse(input)
+    expect(result.success).toBe(false)
+    expect(result.error?.issues.map((issue) => issue.message)).toEqual([
+      'Ogiltigt bankgironummer — kontrollsiffran stämmer inte'
+    ])
   })
 })
 
@@ -139,9 +149,9 @@ describe('the rest of the organization', () => {
   })
 
   test.each([
-    ['name', 'Exempel AB\r\n#VER "A" 999 20261231 "Påhittad"', 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken'],
-    ['name', 'Exempel\tAB', 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken'],
-    ['address', 'Storgatan 1\n111 22 Stockholm', 'Adressen ska stå på en rad, utan radbrytningar eller andra kontrolltecken']
+    ['name', 'Exempel AB\r\n#VER "A" 999 20261231 "Påhittad"', 'Namnet får inte innehålla radbrytningar, kontrolltecken eller osynliga tecken'],
+    ['name', 'Exempel\tAB', 'Namnet får inte innehålla radbrytningar, kontrolltecken eller osynliga tecken'],
+    ['address', 'Storgatan 1\n111 22 Stockholm', 'Adressen ska stå på en rad, utan radbrytningar, kontrolltecken eller osynliga tecken']
   ])('🔒 the %s refuses a line break or other control character', (field, value, message) => {
     // Written into the SIE header and onto every invoice: a line break
     // inside it would start a line of its own (lib/sie.ts neutralises it

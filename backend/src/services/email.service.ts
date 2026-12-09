@@ -409,14 +409,12 @@ export async function sendInvoiceEmail(params: {
 }
 
 /**
- * The company's name, email or bankgiro changed (phase-4 audit, M1).
- *
- * Sent to the PREVIOUS company address and to every admin. Whoever changed
- * the details may be someone with a stolen session redirecting payments to
- * their own bankgiro: the people who would notice are the ones who did NOT
- * make the change, at the addresses that were true before it.
+ * The company's email or bankgiro changed — the full notice, to an ADMIN
+ * (phase-4 audit M1). From → to: they belong to the company and the values
+ * are its own. Whoever changed them may be someone with a stolen session
+ * redirecting payments; the other admins are who would notice.
  */
-export async function sendOrganizationChangedEmail(params: {
+export async function sendChangeNoticeToAdmin(params: {
   to: string
   organizationName: string
   orgNumber: string
@@ -434,7 +432,7 @@ export async function sendOrganizationChangedEmail(params: {
     text: [
       'Hej,',
       '',
-      `Företagsuppgifterna för org.nr ${params.orgNumber} ändrades ${when}:`,
+      `Företagsuppgifterna för ${params.organizationName} (org.nr ${params.orgNumber}) ändrades ${when}:`,
       '',
       ...params.changes.map((change) => `${change.label}: ${change.from} → ${change.to}`),
       '',
@@ -443,6 +441,47 @@ export async function sendOrganizationChangedEmail(params: {
       '',
       'Var det inte ni? Logga in, ändra tillbaka uppgifterna och byt lösenord.',
       'Ändringen finns i revisionsloggen med vem som gjorde den och när.',
+      '',
+      'Vänliga hälsningar,',
+      'Fakturly'
+    ].join('\n')
+  })
+}
+
+/**
+ * The same change, told to the company's PREVIOUS address (round 7).
+ *
+ * Nothing in it was typed by an admin: not the new values, not even the
+ * company name — only the organisationsnummer (which no admin can change),
+ * the NAMES of the fields that changed (our fixed labels), and what to do.
+ * The previous address was itself chosen by an admin; a notice carrying
+ * admin text would let one mail anything to anyone, from our domain.
+ */
+export async function sendChangeNoticeToPreviousAddress(params: {
+  to: string
+  orgNumber: string
+  fields: string[]
+  changedAt: Date
+}): Promise<boolean> {
+  const when = params.changedAt.toLocaleString('sv-SE', { timeZone: 'Europe/Stockholm' })
+
+  return sendAndLog({
+    to: params.to,
+    type: 'ORGANIZATION_CHANGED',
+    subject: `Företagsuppgifterna för org.nr ${params.orgNumber} har ändrats i Fakturly`,
+    text: [
+      'Hej,',
+      '',
+      `Den här adressen var e-postadress för företaget med org.nr ${params.orgNumber} i Fakturly.`,
+      `Följande uppgifter ändrades ${when}:`,
+      '',
+      ...params.fields.map((field) => `- ${field}`),
+      '',
+      'Om ändringen var avsedd behöver du inte göra något.',
+      '',
+      'Om den inte var det: be företagets administratör att logga in, kontrollera',
+      'uppgifterna i inställningarna och byta lösenord. Ändringen finns i',
+      'revisionsloggen med vem som gjorde den och när.',
       '',
       'Vänliga hälsningar,',
       'Fakturly'

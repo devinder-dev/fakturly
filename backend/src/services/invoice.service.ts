@@ -11,7 +11,8 @@ import * as organizationRepository from '../repositories/organization.repository
 import { record, AuditAction, AuditResource } from './audit.service.ts'
 import { sendInvoiceEmail, sellerOf } from './email.service.ts'
 import { getEmailQueue } from '../jobs/queues.ts'
-import { NotFoundError, BusinessRuleError } from '../lib/errors.ts'
+import { NotFoundError, BusinessRuleError, RateLimitError } from '../lib/errors.ts'
+import { spendCustomerEmail } from './sendLimits.service.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 import type { CreateInvoiceInput, InvoiceListQuery } from '../validators/invoice.validator.ts'
 import type { Actor, AuthenticatedUser } from '../types/auth.ts'
@@ -402,6 +403,21 @@ export async function issueCreditNote(
 const notRemindable = (status: string) =>
   new BusinessRuleError(`En faktura med status ${status} kan inte påminnas`)
 
+/** True while the last reminder is less than a day old. */
+const remindedRecently = (invoice: InvoiceRecord, now: Date) =>
+  invoice.reminderSentAt !== null &&
+  now.getTime() - invoice.reminderSentAt.getTime() < invoiceRepository.REMINDER_GAP_MS
+
+/** 429 with the time until the next reminder is allowed. */
+const tooSoon = (invoice: InvoiceRecord, now: Date) =>
+  new RateLimitError(
+    Math.max(
+      1,
+      Math.ceil(((invoice.reminderSentAt?.getTime() ?? 0) + invoiceRepository.REMINDER_GAP_MS - now.getTime()) / 1000)
+    ),
+    'En påminnelse har redan skickats för fakturan det senaste dygnet. Försök igen senare.'
+  )
+
 export type ReminderOutcome = {
   invoice: InvoiceRecord
   /** True when this reminder charged the statutory fee. */
@@ -439,7 +455,13 @@ export async function sendReminder(
     throw notRemindable(invoice.status)
   }
 
+  // At most one a day per invoice (the writes below enforce it too, for two
+  // clicks at once), and every reminder counts toward the organization's
+  // daily customer-email cap — counted before anything is charged or sent.
   const now = new Date()
+  if (remindedRecently(invoice, now)) throw tooSoon(invoice, now)
+  await spendCustomerEmail(actor.organizationId)
+
   let feeCharged = false
   let updated = await invoiceRepository.chargeReminderFee(
     actor.organizationId,
@@ -451,14 +473,17 @@ export async function sendReminder(
   if (updated) {
     feeCharged = true
   } else {
-    // Already charged once — or no longer outstanding: both writes guard on
-    // SENT/OVERDUE, so an invoice paid or credited since the check above
-    // matches neither. Then answer exactly what a request arriving a moment
+    // Already charged once — or no longer outstanding, or reminded a moment
+    // ago by a concurrent click: both writes guard on SENT/OVERDUE and on
+    // the 24-hour gap. Then answer exactly what a request arriving a moment
     // later would get, and send nothing: no email, no audit row.
     const marked = await invoiceRepository.markReminderSent(actor.organizationId, invoiceId, now)
     updated = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
     if (!updated) throw new NotFoundError('Fakturan')
-    if (!marked) throw notRemindable(updated.status)
+    if (!marked) {
+      const open = updated.status === 'SENT' || updated.status === 'OVERDUE'
+      throw open && remindedRecently(updated, now) ? tooSoon(updated, now) : notRemindable(updated.status)
+    }
   }
 
   await record({

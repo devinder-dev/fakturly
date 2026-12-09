@@ -28,6 +28,8 @@ import { VatRate } from '../../src/lib/money.ts'
 import { renderInvoicePdf, sellerFor, termsInDays } from '../../src/services/pdf.service.tsx'
 import * as invoiceRepository from '../../src/repositories/invoice.repository.ts'
 import * as organizationRepository from '../../src/repositories/organization.repository.ts'
+import { renameOrganization } from '../../src/services/organization.service.ts'
+import { env } from '../../src/lib/env.ts'
 import { processEmailJob } from '../../src/jobs/workers/email.worker.ts'
 import type { EmailJobData } from '../../src/jobs/queues.ts'
 
@@ -194,7 +196,7 @@ describe('/organization — the admin\'s own company', () => {
 
   test('a customer is turned away from both — their token names no organization', async () => {
     expect((await authed(app, customerToken)('GET', '/organization')).statusCode).toBe(403)
-    expect((await authed(app, customerToken)('PATCH', '/organization', { name: 'Kapad AB' })).statusCode).toBe(403)
+    expect((await authed(app, customerToken)('PATCH', '/organization', { address: 'Kapad 1' })).statusCode).toBe(403)
   })
 
   test('the organisationsnummer cannot be changed', async () => {
@@ -205,6 +207,44 @@ describe('/organization — the admin\'s own company', () => {
     ])
   })
 
+  test('🔑 the name cannot be changed by an admin — it is the operator\'s (owner, round 7)', async () => {
+    const before = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    const res = await asB()('PATCH', '/organization', { name: 'Skatteverket', address: 'Annan 1, 111 11 Stockholm' })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.details).toEqual([
+      { field: 'name', message: 'Företagets namn ändras av Fakturly — kontakta oss om det ska ändras' }
+    ])
+    // Nothing of the request happened — not even the address beside it.
+    expect(await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).toEqual(before)
+  })
+
+  test('an unknown field is a 400, never a 200 for a change that did not happen', async () => {
+    const res = await asB()('PATCH', '/organization', { bankgirot: '5050-1055' })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.details[0].message).toContain('Okänt fält')
+  })
+
+  test('a bankgiro with a wrong check digit is refused — customers would pay a stranger', async () => {
+    const res = await asB()('PATCH', '/organization', { bankgiro: '5050-1056' })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.details).toEqual([
+      { field: 'bankgiro', message: 'Ogiltigt bankgironummer — kontrollsiffran stämmer inte' }
+    ])
+  })
+
+  test('🎭 the public demo\'s company cannot be changed by a visitor', async () => {
+    const demo = env as { DEMO_MODE: boolean }
+    demo.DEMO_MODE = true
+    try {
+      const res = await asB()('PATCH', '/organization', { bankgiro: '5050-1055' })
+      expect(res.statusCode).toBe(403)
+      expect(res.json().error.message).toBe('Företagsuppgifterna kan inte ändras i demon')
+    } finally {
+      demo.DEMO_MODE = false
+    }
+    expect((await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).bankgiro).toBeNull()
+  })
+
   test('a VAT number must match the STORED organisationsnummer', async () => {
     const res = await asB()('PATCH', '/organization', { vatNumber: 'SE559123456101' })
     expect(res.statusCode).toBe(400)
@@ -213,32 +253,50 @@ describe('/organization — the admin\'s own company', () => {
     ])
   })
 
-  test.each(['name', 'address'])('the %s refuses a line break — it lands in PDFs, emails and SIE', async (field) => {
-    const res = await asB()('PATCH', '/organization', { [field]: 'Rad ett\nRad två' })
+  test('the address refuses a line break — it lands in PDFs, emails and SIE', async () => {
+    const res = await asB()('PATCH', '/organization', { address: 'Rad ett\nRad två' })
     expect(res.statusCode).toBe(400)
   })
 
-  test.each([
-    ['a right-to-left override', 'Faktura\u202EBA'],
-    ['a zero-width space', 'Faktura\u200B AB'],
-    ['a line separator', 'Faktura\u2028AB']
-  ])('the name refuses %s — it would make a name read as something it is not', async (_what, name) => {
-    expect((await asB()('PATCH', '/organization', { name })).statusCode).toBe(400)
+  const UNREADABLE = [
+    ['a right-to-left override', '\u202E'],
+    ['a zero-width space', '\u200B'],
+    ['a line separator', '\u2028'],
+    ['the Hangul choseong filler', '\u115F'],
+    ['the Hangul jungseong filler', '\u1160'],
+    ['the Hangul filler', '\u3164'],
+    ['the halfwidth Hangul filler', '\uFFA0'],
+    ['the blank Braille pattern', '\u2800']
+  ] as const
+
+  test.each(UNREADABLE)('the address refuses %s — it would read as something it is not', async (_what, character) => {
+    const res = await asB()('PATCH', '/organization', { address: `Storgatan${character} 1, 111 22 Stockholm` })
+    expect(res.statusCode).toBe(400)
+  })
+
+  test.each(UNREADABLE)('…and so does the operator\'s rename, for %s', async (_what, character) => {
+    const { orgNumber } = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    await expect(renameOrganization(orgNumber, `Saljare${character} B AB`)).rejects.toThrow()
   })
 
   test('an empty PATCH is refused, not answered 200 for nothing', async () => {
     expect((await asB()('PATCH', '/organization', {})).statusCode).toBe(400)
   })
 
-  test('🔑 B\'s PATCH changes B only — an id in the body is ignored', async () => {
+  test('🔑 an id in the body is refused, not obeyed — and neither company changes', async () => {
+    const aBefore = await prisma.organization.findUniqueOrThrow({ where: { id: orgA } })
+    const bBefore = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+
+    const res = await asB()('PATCH', '/organization', { id: orgA, organizationId: orgA, address: 'Bgatan 2, 222 22 Malmö' })
+    expect(res.statusCode).toBe(400)
+    expect(await prisma.organization.findUniqueOrThrow({ where: { id: orgA } })).toEqual(aBefore)
+    expect(await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).toEqual(bBefore)
+  })
+
+  test('🔑 B\'s PATCH changes B only', async () => {
     const aBefore = await prisma.organization.findUniqueOrThrow({ where: { id: orgA } })
 
-    const res = await asB()('PATCH', '/organization', {
-      id: orgA,
-      organizationId: orgA,
-      address: 'Bgatan 2, 222 22 Malmö',
-      vatNumber: null
-    })
+    const res = await asB()('PATCH', '/organization', { address: 'Bgatan 2, 222 22 Malmö', vatNumber: null })
     expect(res.statusCode).toBe(200)
     expect(res.json().organization.id).toBe(orgB)
     expect(res.json().organization.address).toBe('Bgatan 2, 222 22 Malmö')
@@ -269,15 +327,30 @@ describe('/organization — the admin\'s own company', () => {
     expect(quiet).toHaveLength(0)
 
     const before = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    const newEmail = `ny-${suffix}@b.example.se`
     const loud = await capturingEmails(async () => {
-      const res = await asB()('PATCH', '/organization', { bankgiro: '5050-1055', email: `ny-${suffix}@b.example.se` })
+      const res = await asB()('PATCH', '/organization', { bankgiro: '5050-1055', email: newEmail })
       expect(res.statusCode).toBe(200)
     })
-    const to = loud.map((email) => email.to).sort()
-    expect(to).toEqual([before.email, `seller-b-${suffix}@fakturly.se`].sort())
-    expect(loud.every((email) => email.subject.includes(before.name))).toBe(true)
-    expect(loud[0]!.text).toContain('Bankgiro: (inget) → 5050-1055')
-    expect(loud[0]!.text).toContain(`E-post: ${before.email} → ny-${suffix}@b.example.se`)
+    expect(loud.map((email) => email.to).sort()).toEqual([before.email, `seller-b-${suffix}@fakturly.se`].sort())
+
+    // The admin: the change in full.
+    const toAdmin = loud.find((email) => email.to === `seller-b-${suffix}@fakturly.se`)!
+    expect(toAdmin.subject).toContain(before.name)
+    expect(toAdmin.text).toContain('Bankgiro: (inget) → 5050-1055')
+    expect(toAdmin.text).toContain(`E-post: ${before.email} → ${newEmail}`)
+
+    // 🔑 The previous address: no word an admin typed (round 7) — the org
+    // number, the names of the fields, and what to do. Not the company
+    // name, not the new values.
+    const toPrevious = loud.find((email) => email.to === before.email)!
+    expect(toPrevious.subject).toContain(before.orgNumber)
+    expect(toPrevious.text).toContain(before.orgNumber)
+    expect(toPrevious.text).toContain('- Bankgiro')
+    expect(toPrevious.text).toContain('- E-post')
+    for (const typed of [before.name, '5050-1055', newEmail, 'Bgatan']) {
+      expect(toPrevious.subject + toPrevious.text).not.toContain(typed)
+    }
 
     const row = await prisma.auditLog.findFirst({
       where: { action: 'ORGANIZATION_UPDATED', organizationId: orgB },
@@ -294,16 +367,66 @@ describe('/organization — the admin\'s own company', () => {
   test('🔑 a bankgiro change ALONE notifies — it is the change that redirects payments', async () => {
     const before = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
     const emails = await capturingEmails(async () => {
-      expect((await asB()('PATCH', '/organization', { bankgiro: '123-4567' })).statusCode).toBe(200)
+      expect((await asB()('PATCH', '/organization', { bankgiro: '123-4566' })).statusCode).toBe(200)
     })
     expect(emails.map((email) => email.to)).toContain(before.email)
-    expect(emails[0]!.text).toContain('Bankgiro: 5050-1055 → 123-4567')
+    const toAdmin = emails.find((email) => email.to === `seller-b-${suffix}@fakturly.se`)!
+    expect(toAdmin.text).toContain('Bankgiro: 5050-1055 → 123-4566')
   })
 
   test('the admin sees what changed in their own audit view', async () => {
     const res = await asB()('GET', '/audit-log?action=ORGANIZATION_UPDATED')
     expect(res.statusCode).toBe(200)
-    expect(res.json().entries[0].details.changed.bankgiro).toEqual({ from: '5050-1055', to: '123-4567' })
+    expect(res.json().entries[0].details.changed.bankgiro).toEqual({ from: '5050-1055', to: '123-4566' })
+  })
+
+  test('🔑 at most 5 change notices a day: the 6th change is saved and audited, its notice skipped — loudly', async () => {
+    const day = new Date().toISOString().slice(0, 10)
+    await redis.set(`fakturly:org:change-notices:${orgB}:${day}`, '5', 'EX', 60)
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const emails = await capturingEmails(async () => {
+        expect((await asB()('PATCH', '/organization', { bankgiro: '540-2961' })).statusCode).toBe(200)
+      })
+      expect(emails).toHaveLength(0)
+      expect(logged.mock.calls.some(([message]) => String(message).includes('notice skipped'))).toBe(true)
+    } finally {
+      logged.mockRestore()
+      await clearRateLimits()
+    }
+    expect((await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).bankgiro).toBe('540-2961')
+    const row = await prisma.auditLog.findFirst({
+      where: { action: 'ORGANIZATION_UPDATED', organizationId: orgB },
+      orderBy: { createdAt: 'desc' }
+    })
+    expect(row!.details).toEqual({ changed: { bankgiro: { from: '123-4566', to: '540-2961' } } })
+  })
+
+  test('a mail failure after the change does not turn the saved change into an error', async () => {
+    const failing = spyOn(mailer, 'sendEmail').mockImplementation(async () => {
+      throw new Error('mail server down')
+    })
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect((await asB()('PATCH', '/organization', { bankgiro: '5050-1055' })).statusCode).toBe(200)
+      expect(logged.mock.calls.some(([message]) => String(message).includes('change notice failed'))).toBe(true)
+    } finally {
+      failing.mockRestore()
+      logged.mockRestore()
+    }
+    expect((await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).bankgiro).toBe('5050-1055')
+  })
+
+  test('🏁 five changes at once: each "from" is what that change replaced — the read is under the row lock', async () => {
+    const start = (await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).paymentTermsDays
+    const results = await Promise.all(
+      [11, 12, 13, 14, 15].map((days) => organizationRepository.updateOrganization(orgB, { paymentTermsDays: days }))
+    )
+    // A chain: every "before" is a distinct value, the start or another change's "after".
+    const befores = results.map((result) => result.before.paymentTermsDays)
+    expect(new Set(befores).size).toBe(5)
+    const afters = new Set(results.map((result) => result.after.paymentTermsDays))
+    expect(befores.every((value) => value === start || afters.has(value))).toBe(true)
   })
 })
 
@@ -311,15 +434,28 @@ describe('/organization — the admin\'s own company', () => {
 // The PDF before and after a rename
 // ─────────────────────────────────────────────────────────────
 
-describe('🔑 after a PATCH, a sent invoice keeps its seller; a draft shows the new one', () => {
+describe('🔑 after a rename, a sent invoice keeps its seller; a draft shows the new one', () => {
   let sent: string
   let draft: string
 
   beforeAll(async () => {
     sent = await sentFor(asA, clientOfA)
     draft = await draftFor(asA, clientOfA)
-    const res = await asA()('PATCH', '/organization', { name: NEW_NAME, address: 'Nygatan 3, 333 33 Lund' })
-    expect(res.statusCode).toBe(200)
+    // The name by the operator's command; the address by the admin.
+    const { orgNumber } = await prisma.organization.findUniqueOrThrow({ where: { id: orgA } })
+    expect((await renameOrganization(orgNumber, NEW_NAME)).name).toBe(NEW_NAME)
+    expect((await asA()('PATCH', '/organization', { address: 'Nygatan 3, 333 33 Lund' })).statusCode).toBe(200)
+  })
+
+  test('the rename is audited as ORGANIZATION_CHANGED, from → to, by no user — and A\'s admin sees it', async () => {
+    const row = await prisma.auditLog.findFirst({ where: { action: 'ORGANIZATION_CHANGED', organizationId: orgA } })
+    expect(row).not.toBeNull()
+    expect(row!.userId).toBeNull()
+    expect(row!.resourceId).toBe(orgA)
+    expect(row!.details).toEqual({ by: 'operator', changed: { name: { from: OLD_NAME, to: NEW_NAME } } })
+
+    const view = await asA()('GET', '/audit-log?action=ORGANIZATION_CHANGED')
+    expect(view.json().entries).toHaveLength(1)
   })
 
   test('the sent invoice still prints the old name', async () => {
@@ -344,6 +480,13 @@ describe('🔑 after a PATCH, a sent invoice keeps its seller; a draft shows the
       (async () => prisma.invoice.update({ where: { id: sent }, data: { sellerName: NEW_NAME } }))()
     ).rejects.toThrow('cannot change')
     expect((await prisma.invoice.findUniqueOrThrow({ where: { id: sent } })).sellerName).toBe(OLD_NAME)
+  })
+
+  test('🗄️ …nor turn it back into a draft — the way around the freeze', async () => {
+    await expect(
+      (async () => prisma.invoice.update({ where: { id: sent }, data: { status: 'DRAFT' } }))()
+    ).rejects.toThrow('cannot become a draft again')
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: sent } })).status).toBe('SENT')
   })
 
   test('the portal names the seller as the invoice does, not as the company is called today', async () => {
@@ -526,12 +669,21 @@ describe('POST /clients/{id}/resend-invite — one answer for every login', () =
     expect(pending.json()).toEqual(activated.json())
   })
 
-  test('…and so are the audit rows: INVITE_SENT, under no organization, for both', async () => {
-    for (const userId of [pendingUser, activatedUser]) {
-      const rows = await prisma.auditLog.findMany({ where: { action: 'INVITE_SENT', resourceId: userId } })
-      expect(rows.length).toBeGreaterThan(0)
-      expect(rows.every((row) => row.organizationId === null)).toBe(true)
-    }
+  test('the audit says what went out: INVITE_SENT only with a link, LOGIN_REMINDER_SENT without — both under no organization', async () => {
+    const actions = async (userId: string) =>
+      prisma.auditLog.findMany({
+        where: { resourceId: userId, action: { in: ['INVITE_SENT', 'LOGIN_REMINDER_SENT'] } },
+        select: { action: true, organizationId: true }
+      })
+
+    const pending = await actions(pendingUser)
+    expect(pending.length).toBeGreaterThan(0)
+    expect(pending.every((row) => row.action === 'INVITE_SENT' && row.organizationId === null)).toBe(true)
+
+    // Added by B as an existing login: no row then; each resend after it, one.
+    const activated = await actions(activatedUser)
+    expect(activated.length).toBeGreaterThan(0)
+    expect(activated.every((row) => row.action === 'LOGIN_REMINDER_SENT' && row.organizationId === null)).toBe(true)
   })
 
   test('at most 3 per customer per hour, counted per customer record', async () => {

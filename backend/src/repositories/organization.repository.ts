@@ -101,27 +101,41 @@ export type UpdateOrganizationData = {
 }
 
 /**
- * Changes an organization's own details. The id always comes from the
- * caller's verified token, never from the request.
+ * Changes an organization's details, and returns them as they were just
+ * before AND just after — the "from" and "to" of the audit row.
  *
- * Field by field, not `data: input`: the organisationsnummer is not in this
- * type and can never be written here, whatever a caller sends.
+ * The id comes from the caller's verified token (an admin) or from the
+ * operator's command line (a rename), never from a request body. Field by
+ * field, not `data: input`: the organisationsnummer is not in this type and
+ * can never be written here, whatever a caller sends.
+ *
+ * The "before" is read under a row lock (SELECT … FOR UPDATE) in the same
+ * transaction as the write. Read outside it, two PATCHes at once could both
+ * read the same old bankgiro, and the second audit row would claim a change
+ * "from" a value that had already been replaced — the log would hide the
+ * first change. Locked, the second waits for the first to commit and reads
+ * what the first wrote (round 7).
  */
 export async function updateOrganization(
   id: string,
   data: UpdateOrganizationData
-): Promise<OrganizationRecord> {
-  return prisma.organization.update({
-    where: { id },
-    data: {
-      ...(data.name !== undefined ? { name: data.name } : {}),
-      ...(data.vatNumber !== undefined ? { vatNumber: data.vatNumber } : {}),
-      ...(data.address !== undefined ? { address: data.address } : {}),
-      ...(data.email !== undefined ? { email: data.email } : {}),
-      ...(data.bankgiro !== undefined ? { bankgiro: data.bankgiro } : {}),
-      ...(data.fSkatt !== undefined ? { fSkatt: data.fSkatt } : {}),
-      ...(data.paymentTermsDays !== undefined ? { paymentTermsDays: data.paymentTermsDays } : {})
-    },
-    select: organizationSelect
+): Promise<{ before: OrganizationRecord; after: OrganizationRecord }> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT 1 FROM "Organization" WHERE "id" = ${id} FOR UPDATE`
+    const before = await tx.organization.findUniqueOrThrow({ where: { id }, select: organizationSelect })
+    const after = await tx.organization.update({
+      where: { id },
+      data: {
+        ...(data.name !== undefined ? { name: data.name } : {}),
+        ...(data.vatNumber !== undefined ? { vatNumber: data.vatNumber } : {}),
+        ...(data.address !== undefined ? { address: data.address } : {}),
+        ...(data.email !== undefined ? { email: data.email } : {}),
+        ...(data.bankgiro !== undefined ? { bankgiro: data.bankgiro } : {}),
+        ...(data.fSkatt !== undefined ? { fSkatt: data.fSkatt } : {}),
+        ...(data.paymentTermsDays !== undefined ? { paymentTermsDays: data.paymentTermsDays } : {})
+      },
+      select: organizationSelect
+    })
+    return { before, after }
   })
 }

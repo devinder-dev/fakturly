@@ -69,9 +69,16 @@ const DEMO_ORGANIZATION = {
   orgNumber: '559123-4561',
   vatNumber: 'SE559123456101',
   address: 'Sveavägen 1, 111 57 Stockholm',
-  email: 'faktura@fakturly.se',
-  bankgiro: '123-4567'
+  email: 'faktura@fakturly.se'
 }
+
+/**
+ * Invalid ON PURPOSE (owner, 2026-10-04): its check digit is wrong, so the
+ * demo PDFs, which anyone can download, show a bankgiro nobody can pay —
+ * no visitor's money can reach a real account. The validator refuses it,
+ * so it is written past the schema; a PATCH could never set it.
+ */
+const DEMO_BANKGIRO = '123-4567'
 
 // ─────────────────────────────────────────────────────────────
 // The script
@@ -208,10 +215,12 @@ export async function resetDemoData(now: Date = new Date()): Promise<DemoSummary
   await wipeEverything()
 
   // ── The organization, before anyone who belongs to it ────────
-  // Through the real validator and service, like everything else here.
-  const organization = await organizationService.createOrganization(
-    createOrganizationSchema.parse(DEMO_ORGANIZATION)
-  )
+  // Through the real validator and service, like everything else here —
+  // all but the deliberately unpayable bankgiro (see DEMO_BANKGIRO).
+  const organization = await organizationService.createOrganization({
+    ...createOrganizationSchema.parse(DEMO_ORGANIZATION),
+    bankgiro: DEMO_BANKGIRO
+  })
 
   // ── People ───────────────────────────────────────────────────
   const admin = await prisma.user.create({

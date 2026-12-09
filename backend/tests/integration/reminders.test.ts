@@ -13,7 +13,8 @@ import {
   cleanupUsers,
   cleanupOrganizations,
   uniqueSuffix,
-  prisma
+  prisma,
+  redis
 } from '../helpers.ts'
 import { VatRate, REMINDER_FEE_ORE, totalDueOre } from '../../src/lib/money.ts'
 import { getEmailQueue, closeQueues } from '../../src/jobs/queues.ts'
@@ -82,9 +83,13 @@ describe('POST /invoices/:id/reminder', () => {
     expect(rows[0]!.amountOre).toBe(6_000)
   })
 
-  test('🔑 a second reminder sends again but charges nothing more', async () => {
+  test('🔑 a second reminder, a day later, sends again but charges nothing more', async () => {
     const invoice = await issue()
     await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)
+    await prisma.invoice.update({
+      where: { id: invoice.id },
+      data: { reminderSentAt: new Date(Date.now() - 25 * 60 * 60 * 1000) }
+    })
     const again = await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)
 
     expect(again.statusCode).toBe(200)
@@ -95,6 +100,63 @@ describe('POST /invoices/:id/reminder', () => {
     expect(rows).toBe(1)
     // Lag (1981:739): one fee per debt. The "once" lives in the WHERE clause,
     // so two simultaneous clicks cannot both charge.
+  })
+
+  test('🔑 at most one reminder a day: the second at once is 429 — no stamp moved, no email, no audit row', async () => {
+    const invoice = await issue()
+    expect((await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)).statusCode).toBe(200)
+    const first = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+    const budget = `fakturly:org:customer-emails:${organizationId}:${new Date().toISOString().slice(0, 10)}`
+    const spentBefore = await redis.get(budget)
+
+    const again = await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)
+    expect(again.statusCode).toBe(429)
+    expect(again.json().error.message).toBe(
+      'En påminnelse har redan skickats för fakturan det senaste dygnet. Försök igen senare.'
+    )
+    const retryAfter = Number(again.headers['retry-after'])
+    expect(retryAfter).toBeGreaterThan(23 * 60 * 60)
+    expect(retryAfter).toBeLessThanOrEqual(24 * 60 * 60)
+    // Refused before it costs anything: the day's email budget is untouched.
+    expect(await redis.get(budget)).toBe(spentBefore)
+
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })).reminderSentAt).toEqual(
+      first.reminderSentAt
+    )
+    expect(await prisma.auditLog.count({ where: { action: 'REMINDER_SENT', resourceId: invoice.id } })).toBe(1)
+    const queued = await getEmailQueue().getJobs(['waiting', 'delayed'])
+    expect(queued.filter((job) => job.data.invoiceId === invoice.id && job.data.kind === 'payment-reminder')).toHaveLength(1)
+  })
+
+  test('🏁 two clicks at once: one reminder — the 24-hour gap is in the write itself', async () => {
+    const invoice = await issue()
+    await asAdmin()('POST', `/invoices/${invoice.id}/reminder`) // the fee, a day ago:
+    await prisma.invoice.update({
+      where: { id: invoice.id },
+      data: { reminderSentAt: new Date(Date.now() - 25 * 60 * 60 * 1000) }
+    })
+    const now = new Date()
+    const results = await Promise.all([
+      invoiceRepository.markReminderSent(organizationId, invoice.id, now),
+      invoiceRepository.markReminderSent(organizationId, invoice.id, now)
+    ])
+    expect(results.filter(Boolean)).toHaveLength(1)
+  })
+
+  test('🔑 reminders count toward the 200 customer emails a day — over it, no fee and no email', async () => {
+    const invoice = await issue()
+    const day = new Date().toISOString().slice(0, 10)
+    await redis.set(`fakturly:org:customer-emails:${organizationId}:${day}`, '200', 'EX', 60)
+    try {
+      const res = await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)
+      expect(res.statusCode).toBe(429)
+      const after = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } })
+      expect(after.reminderFeeOre).toBe(0)
+      expect(after.reminderSentAt).toBeNull()
+    } finally {
+      await clearRateLimits()
+    }
+    expect((await asAdmin()('POST', `/invoices/${invoice.id}/reminder`)).statusCode).toBe(200)
   })
 
   test('the reminder email is queued, and states the fee', async () => {

@@ -39,7 +39,11 @@ export const AuditAction = {
   PASSWORD_SET: 'PASSWORD_SET',
   /** An existing user changed their password via a reset link. */
   PASSWORD_RESET: 'PASSWORD_RESET',
+  /** A set-password link was issued and emailed. Filed under no organization. */
   INVITE_SENT: 'INVITE_SENT',
+  /** An activated login was told "you are a customer of …, log in as usual" —
+   *  no link, no credential. Filed under no organization. */
+  LOGIN_REMINDER_SENT: 'LOGIN_REMINDER_SENT',
   CLIENT_CREATED: 'CLIENT_CREATED',
   CLIENT_UPDATED: 'CLIENT_UPDATED',
   INVOICE_CREATED: 'INVOICE_CREATED',
@@ -63,6 +67,10 @@ export const AuditAction = {
   /** An admin changed their own company's details: the seller on every
    *  draft and every invoice issued from now on. */
   ORGANIZATION_UPDATED: 'ORGANIZATION_UPDATED',
+  /** No acting user — an operator ran `bun run org:rename`. The company's
+   *  name is operator-only (owner's decision, round 7); details holds
+   *  from → to. Filed under the organization, so its admins see it. */
+  ORGANIZATION_CHANGED: 'ORGANIZATION_CHANGED',
   /** No acting user — an operator ran `bun run seed`. The only way an ADMIN
    *  comes into existence, so every one of them leaves this row. */
   ADMIN_CREATED: 'ADMIN_CREATED'

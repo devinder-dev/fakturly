@@ -17,7 +17,8 @@ import {
   cleanupUsers,
   cleanupOrganizations,
   uniqueSuffix,
-  prisma
+  prisma,
+  redis
 } from '../helpers.ts'
 import { signStubPayload } from '../../src/lib/stripe.ts'
 import * as stripe from '../../src/lib/stripe.ts'
@@ -381,6 +382,43 @@ describe('🏁 a link that should die, and the money around it (round 6)', () =>
     expect(
       await prisma.auditLog.count({ where: { action: 'PAYMENT_LINK_CREATED', resourceId: invoice.id } })
     ).toBe(1)
+  })
+
+  test('🔑 …and a retry before that webhook gets no new link — "Betalningen registreras" until it lands', async () => {
+    const invoice = await makeInvoice()
+    const oldLink: string = (await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)).json().sessionId
+    const SETTLING = 'Betalningen registreras – försök igen om en stund.'
+
+    await withExpiry(
+      async (sessionId) => (sessionId === oldLink ? 'paid' : 'expired'),
+      async () => {
+        const res = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+        expect(res.statusCode).toBe(422)
+        expect(res.json().error.message).toBe(SETTLING)
+      }
+    )
+
+    // The customer retries at once. Stripe is not even asked for a session.
+    const create = spyOn(stripe, 'createCheckoutSession')
+    try {
+      const retry = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+      expect(retry.statusCode).toBe(422)
+      expect(retry.json().error.message).toBe(SETTLING)
+      expect(create).not.toHaveBeenCalled()
+    } finally {
+      create.mockRestore()
+    }
+    const ttl = await redis.ttl(`fakturly:checkout:settling:${invoice.id}`)
+    expect(ttl).toBeGreaterThan(0)
+    expect(ttl).toBeLessThanOrEqual(30 * 60)
+
+    // The webhook lands: from now on the precise answer.
+    await invoiceRepository.markPaid(organizationId, invoice.id, {
+      stripePaymentId: `pi_settled_${suffix}`,
+      amountOre: invoice.grossTotalOre
+    })
+    const later = await asAdmin()('POST', `/invoices/${invoice.id}/payment-link`)
+    expect(later.json().error.message).toBe('Fakturan är redan betald')
   })
 
   test('🏁 a reminder fee lands between the read and the store: 422, no link stored, the new one dies', async () => {

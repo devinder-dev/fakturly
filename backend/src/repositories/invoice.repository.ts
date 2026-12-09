@@ -680,6 +680,20 @@ export async function createCreditNote(
 // ─────────────────────────────────────────────────────────────
 
 /**
+ * At most one reminder per invoice per 24 hours (round 7). A reminder is an
+ * email from our domain to the seller's customer; without a gap, one click
+ * after another is a way to flood a stranger's inbox in our name. Enforced
+ * in the WHERE of both writes below, like the fee's "once": two clicks at
+ * the same moment cannot both stamp a reminder.
+ */
+export const REMINDER_GAP_MS = 24 * 60 * 60 * 1000
+
+/** "No reminder yet, or the last one at least REMINDER_GAP_MS before now." */
+const remindableAt = (now: Date) => ({
+  OR: [{ reminderSentAt: null }, { reminderSentAt: { lte: new Date(now.getTime() - REMINDER_GAP_MS) } }]
+})
+
+/**
  * Charges the statutory reminder fee — once — and stamps the reminder.
  *
  * `reminderFeeOre: 0` in the WHERE clause is the "once" rule, enforced by the
@@ -702,7 +716,8 @@ export async function chargeReminderFee(
         organizationId,
         type: 'INVOICE',
         status: { in: ['SENT', 'OVERDUE'] },
-        reminderFeeOre: 0
+        reminderFeeOre: 0,
+        ...remindableAt(sentAt)
       },
       data: { reminderFeeOre: feeOre, reminderSentAt: sentAt }
     })
@@ -730,10 +745,10 @@ export async function chargeReminderFee(
 
 /**
  * A repeat reminder: the timestamp moves, no fee is added. False when no
- * invoice matched: another organization's, or one that is no longer
- * outstanding — paid or credited since the caller looked. The same status
- * guard as chargeReminderFee, so a reminder is never stamped on an invoice
- * nobody owes anything on.
+ * invoice matched: another organization's, one that is no longer
+ * outstanding — paid or credited since the caller looked — or one reminded
+ * less than REMINDER_GAP_MS ago. The same guards as chargeReminderFee, so a
+ * reminder is never stamped on an invoice nobody owes anything on.
  */
 export async function markReminderSent(
   organizationId: string,
@@ -741,7 +756,7 @@ export async function markReminderSent(
   sentAt: Date
 ): Promise<boolean> {
   const updated = await prisma.invoice.updateMany({
-    where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
+    where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] }, ...remindableAt(sentAt) },
     data: { reminderSentAt: sentAt }
   })
   return updated.count > 0

@@ -16,6 +16,7 @@ import {
   isValidOrganisationsnummer,
   normalizeOrganisationsnummer
 } from '../lib/personnummer.ts'
+import { isValidLuhn } from '../lib/ocr.ts'
 
 const stripSpacesAndDashes = (value: string) => value.replace(/[\s-]/g, '')
 
@@ -48,7 +49,13 @@ const requiredText = (missing: string, wrongType: string) => ({
 // and paragraph separators (\p{Zl}, \p{Zp}), which some programs break
 // lines on. A company name is printed in email subjects and on invoices,
 // where a name that reads differently from what it is, is a phishing tool.
-const CONTROL_CHARACTER = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+//
+// And the characters that are letters to Unicode but print as nothing: the
+// Hangul fillers (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille
+// pattern (U+2800). None is a format character, so \p{Cf} lets them
+// through, yet each makes a name or address look emptier — or more like
+// another one — than it is (round 7).
+const CONTROL_CHARACTER = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0\u2800]/u
 const isSingleLine = (text: string) => !CONTROL_CHARACTER.test(text)
 
 /**
@@ -91,24 +98,34 @@ export const vatNumberSchema = z
   .transform((value) => value.replace(/\s/g, '').toUpperCase())
   .pipe(z.string().regex(VAT_NUMBER_STORED, { message: 'Ogiltigt momsregistreringsnummer' }))
 
-/** Bankgironummer: seven or eight digits, stored as NNN-NNNN or NNNN-NNNN. */
+/**
+ * Bankgironummer: seven or eight digits, stored as NNN-NNNN or NNNN-NNNN.
+ *
+ * The last digit is a Luhn (modulus 10) check digit over the others, as on
+ * an OCR reference — so a mistyped digit is caught here, before customers
+ * pay a stranger's bankgiro (round 7). The demo's 123-4567 fails it on
+ * purpose, so nobody can pay it: the demo seed writes it past this schema.
+ */
 export const bankgiroSchema = z
   .string({ message: 'Ogiltigt bankgironummer' })
   .max(20, { message: 'Ogiltigt bankgironummer' })
   .transform(stripSpacesAndDashes)
   .pipe(z.string().regex(/^\d{7,8}$/, { message: 'Ogiltigt bankgironummer' }))
+  // A pipe of its own, so a wrong length is not also "wrong check digit".
+  .pipe(z.string().refine(isValidLuhn, { message: 'Ogiltigt bankgironummer — kontrollsiffran stämmer inte' }))
   .transform((digits) => `${digits.slice(0, -4)}-${digits.slice(-4)}`)
 
 // ── One rule per field, shared by create and update ─────────────
 // Two copies would drift: an address refused at creation but accepted by a
 // PATCH reaches every invoice PDF and email all the same.
 
-const nameField = z
+/** The company's name — set by the operator only (org:create, org:rename). */
+export const organizationNameSchema = z
   .string(requiredText('Ange företagets namn', 'Ogiltigt namn'))
   .trim()
   .min(1, { message: 'Ange företagets namn' })
   .max(200, { message: 'Namnet får vara högst 200 tecken' })
-  .refine(isSingleLine, { message: 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken' })
+  .refine(isSingleLine, { message: 'Namnet får inte innehålla radbrytningar, kontrolltecken eller osynliga tecken' })
 
 // Required: a Swedish invoice must state the seller's address.
 const addressField = z
@@ -116,7 +133,7 @@ const addressField = z
   .trim()
   .min(1, { message: 'Ange företagets adress' })
   .max(300, { message: 'Adressen får vara högst 300 tecken' })
-  .refine(isSingleLine, { message: 'Adressen ska stå på en rad, utan radbrytningar eller andra kontrolltecken' })
+  .refine(isSingleLine, { message: 'Adressen ska stå på en rad, utan radbrytningar, kontrolltecken eller osynliga tecken' })
 
 // Where customers' replies to invoice emails go. Type and length are
 // checked here, in Swedish, before the shared emailSchema (whose own type
@@ -143,7 +160,7 @@ export function vatNumberMatches(vatNumber: string, orgNumber: string): boolean 
 export const createOrganizationSchema = z
   .object(
     {
-      name: nameField,
+      name: organizationNameSchema,
       orgNumber: orgNumberSchema,
       // Optional: a business below the VAT threshold has none.
       vatNumber: vatNumberSchema.optional(),
@@ -174,30 +191,42 @@ export const createOrganizationSchema = z
     }
   })
 
+/** Refuses a field outright: present at all is an error, never ignored. */
+const refused = (message: string) =>
+  z
+    .unknown()
+    .refine((value) => value === undefined, { message })
+    .optional()
+
 /**
  * PATCH /organization — the admin edits their OWN company's details.
  *
- * Every field optional; only those sent change. Two are special:
+ * Every field optional; only those sent change. Refused outright, not
+ * silently dropped — dropping would answer 200 to a change that did not
+ * happen:
  *
- *   orgNumber — refused outright, not silently dropped. It is the legal
- *     identity of the company and the key the operator created the tenant
- *     under; a different number is a different company, i.e. a new tenant.
- *     Dropping it quietly would answer 200 to a change that did not happen.
- *   vatNumber, bankgiro — null removes them (no longer VAT-registered; card
- *     payments only). Whether a VAT number matches the STORED
- *     organisationsnummer is checked by the service, which has it.
+ *   orgNumber — the legal identity of the company and the key the operator
+ *     created the tenant under; a different number is a different company,
+ *     i.e. a new tenant.
+ *   name — operator-only (owner's decision, round 7). Every email we send for
+ *     the seller, from our own domain, carries it: a tenant that could rename
+ *     itself "Skatteverket" could phish in our name. The operator renames on
+ *     request (`bun run org:rename`), audited as ORGANIZATION_CHANGED.
+ *   any key not listed — strict: a misspelt "bankgirot" is a 400 naming no
+ *     field, not a 200 that changed nothing.
+ *
+ * vatNumber, bankgiro: null removes them (no longer VAT-registered; card
+ * payments only). Whether a VAT number matches the STORED
+ * organisationsnummer is checked by the service, which has it.
  *
  * Changes reach drafts and future invoices only: an issued invoice keeps the
  * seller frozen on it (Invoice.seller*), as the law requires.
  */
 export const updateOrganizationSchema = z
-  .object(
+  .strictObject(
     {
-      name: nameField.optional(),
-      orgNumber: z
-        .unknown()
-        .refine((value) => value === undefined, { message: 'Organisationsnumret kan inte ändras' })
-        .optional(),
+      name: refused('Företagets namn ändras av Fakturly — kontakta oss om det ska ändras'),
+      orgNumber: refused('Organisationsnumret kan inte ändras'),
       vatNumber: vatNumberSchema.nullable().optional(),
       address: addressField.optional(),
       email: emailField.optional(),
@@ -205,9 +234,14 @@ export const updateOrganizationSchema = z
       fSkatt: fSkattField.optional(),
       paymentTermsDays: paymentTermsDaysField.optional()
     },
-    { message: 'Ogiltiga företagsuppgifter' }
+    {
+      error: (issue) =>
+        issue.code === 'unrecognized_keys'
+          ? 'Okänt fält — bara adress, e-post, momsregistreringsnummer, bankgiro, F-skatt och betalningsvillkor kan ändras'
+          : 'Ogiltiga företagsuppgifter'
+    }
   )
-  .transform(({ orgNumber: _refused, ...changes }) => changes)
+  .transform(({ orgNumber: _orgNumber, name: _name, ...changes }) => changes)
   .refine((changes) => Object.values(changes).some((value) => value !== undefined), {
     message: 'Ange minst ett fält att ändra'
   })

@@ -18,6 +18,7 @@ import * as webhookEventRepository from '../repositories/webhookEvent.repository
 import { record, AuditAction, AuditResource } from './audit.service.ts'
 import { sendPaymentConfirmationEmail, sellerOf } from './email.service.ts'
 import { env } from '../lib/env.ts'
+import { redis } from '../lib/redis.ts'
 import { totalDueOre } from '../lib/money.ts'
 import { NotFoundError, BusinessRuleError } from '../lib/errors.ts'
 import type { RequestContext } from './auth.service.ts'
@@ -64,6 +65,15 @@ export async function createPaymentLink(
 
   if (invoice.status === 'CREDITED') {
     throw new BusinessRuleError('Fakturan är krediterad och kan inte betalas')
+  }
+
+  // Stripe said an earlier link was paid, and the webhook that marks the
+  // invoice PAID has not landed yet. Until it does (or the marker lapses),
+  // no new link: the customer would be shown "pay" for an invoice they
+  // just paid. After the PAID check above, so once the webhook lands the
+  // answer is the precise "already paid".
+  if ((await redis.exists(settlingKey(invoice.id))) === 1) {
+    throw settling()
   }
 
   const client = await clientRepository.findClientById(actor.organizationId, invoice.clientId)
@@ -118,7 +128,14 @@ export async function createPaymentLink(
   // or the webhook has already marked the invoice. Either way it is settled,
   // and the link just stored must not take a second payment.
   const now = await invoiceRepository.findInvoiceById(actor.organizationId, invoice.id)
-  if (replaced === 'paid' || !now || (now.status !== 'SENT' && now.status !== 'OVERDUE')) {
+  if (replaced === 'paid') {
+    await expireOrReport(session.id, actor, context)
+    // Paid, but not yet recorded: remember it, so a retry a second from now
+    // is not handed a fresh link before the webhook arrives (round 7).
+    await redis.set(settlingKey(invoice.id), '1', 'EX', SETTLING_SECONDS)
+    throw settling()
+  }
+  if (!now || (now.status !== 'SENT' && now.status !== 'OVERDUE')) {
     await expireOrReport(session.id, actor, context)
     throw changedMeanwhile()
   }
@@ -137,6 +154,16 @@ export async function createPaymentLink(
 }
 
 const changedMeanwhile = () => new BusinessRuleError('Fakturan ändrades medan länken skapades. Försök igen.')
+
+/**
+ * "A payment for this invoice is on its way." Stripe's webhook normally
+ * lands within seconds; it retries for days if we were down. Thirty minutes
+ * covers the ordinary case, and after it the normal checks apply again — a
+ * link whose payment then failed must not block the invoice for ever.
+ */
+const SETTLING_SECONDS = 30 * 60
+const settlingKey = (invoiceId: string) => `fakturly:checkout:settling:${invoiceId}`
+const settling = () => new BusinessRuleError('Betalningen registreras – försök igen om en stund.')
 
 /**
  * Expires a session, and makes a failure impossible to miss. A link that

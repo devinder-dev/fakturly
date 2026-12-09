@@ -114,12 +114,13 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries six migrations, applied on boot in order:
+The release carries seven migrations, applied on boot in order:
 `20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
 `20261015092148_password_set_at`,
 `20261208140000_credit_note_same_organization`,
-`20261209090000_invoice_seller_snapshot` and
-`20261209120000_seller_safeguards`. **The previous release cannot
+`20261209090000_invoice_seller_snapshot`,
+`20261209120000_seller_safeguards` and
+`20261210090000_issued_invoice_never_draft_again`. **The previous release cannot
 write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
@@ -226,16 +227,26 @@ current for every invoice).
   service's environment in the Render dashboard all the same.
 - **After deploying, remove `COMPANY_*` from the host.** The code no longer
   reads them; each organization edits its own details with
-  `PATCH /organization`.
+  `PATCH /organization` — all but its name, which the operator changes on
+  request with `bun run org:rename --org-number … --name …`.
 - **It adds a CHECK** that an issued invoice has a seller. The backfill
   runs first, so it validates at once; at demo size, milliseconds.
-- **Rolling back:** a new migration dropping the CHECK
-  (`Invoice_seller_snapshot_when_issued`), the seven `seller*` columns and
-  the index `Invoice_creditsInvoiceId_organizationId_idx`. The previous
-  release never reads the columns, so it runs on the new schema as it is;
-  dropping them throws away the frozen sellers, which a later re-run of the
-  backfill would recreate from the *current* organization — i.e. wrongly,
-  for any organization renamed in between. Prefer leaving them.
+- **A code-only rollback needs a migration first.** A release from before
+  this migration does not write `seller*` when it issues: its `markSent`
+  and `createCreditNote` would hit the CHECK, and sending invoices and
+  issuing credit notes would fail with a 500. So rolling the CODE back
+  means shipping a new migration that drops
+  `Invoice_seller_snapshot_when_issued` (and any later CHECK of the same
+  kind) before the old code serves. Everything else stays: the `seller*`
+  columns, the index, the triggers and tables of later migrations are
+  invisible to the old code. Dropping the columns would throw away the
+  frozen sellers, which a later backfill would recreate from the *current*
+  organization — wrongly, for any organization renamed in between.
+- **Rolling forward again** after such a rollback: invoices the old code
+  issued have no seller. A new migration backfills them (they were issued
+  under their organization's details as they are now, unless it changed
+  meanwhile) and then re-adds the CHECK — in that order, or the CHECK
+  fails on them.
 
 **`20261209120000_seller_safeguards`** adds `AuditLog.details` (nullable
 JSON), the email type `ORGANIZATION_CHANGED`, and a trigger
@@ -243,10 +254,18 @@ JSON), the email type `ORGANIZATION_CHANGED`, and a trigger
 issued invoice. No data changes, no long lock (the column is nullable with
 no default). The function is created with `SET search_path = ''` and
 `EXECUTE` revoked from `PUBLIC`, so Supabase's linter has nothing to flag.
-Rolling back: `DROP TRIGGER "invoice_seller_frozen" ON "Invoice"; DROP
-FUNCTION "invoice_seller_frozen"();` in a new migration. The column and the
-enum value are harmless to the previous release, which never reads them;
-Postgres cannot remove an enum value anyway.
+The column and the enum value are harmless to an older release, which never
+reads them; Postgres cannot remove an enum value anyway. The trigger is
+replaced by the next migration.
+
+**`20261210090000_issued_invoice_never_draft_again`** replaces that
+trigger with `invoice_issued_frozen`, which also refuses an issued invoice
+going back to `DRAFT` (the way around the seller freeze). No data changes;
+`DROP`/`CREATE TRIGGER` takes a brief lock on `Invoice`, milliseconds at any
+size. Harmless to older code, which never moves an invoice back to `DRAFT`
+or rewrites its seller — a code-only rollback leaves it in place. Removing
+it would be `DROP TRIGGER "invoice_issued_frozen" ON "Invoice"; DROP FUNCTION
+"invoice_issued_frozen"();` in a new migration.
 
 ## 3. Frontend — Vercel
 

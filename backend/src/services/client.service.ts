@@ -14,11 +14,11 @@ import { record, AuditAction, AuditResource } from './audit.service.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
 import * as organizationRepository from '../repositories/organization.repository.ts'
 import type { LoginState } from '../repositories/client.repository.ts'
-import { redis } from '../lib/redis.ts'
+import { spend, spendCustomerEmail } from './sendLimits.service.ts'
 import type { ClientRecord, ListClientsResult } from '../repositories/client.repository.ts'
 import type { RequestContext } from './auth.service.ts'
 import { env } from '../lib/env.ts'
-import { NotFoundError, ForbiddenError, RateLimitError } from '../lib/errors.ts'
+import { NotFoundError, ForbiddenError } from '../lib/errors.ts'
 import type { Actor, AuthenticatedUser } from '../types/auth.ts'
 
 export type CreateClientInput = {
@@ -119,7 +119,7 @@ export async function createClient(
     // organization, it would be the one row in this admin's audit trail that
     // appears only when the address was brand new: the same "did they
     // already exist?" leak the identical 201 exists to prevent.
-    await recordInviteSent(created.userId, created.email, actor, context)
+    await recordWhatWasSent(told, created.userId, created.email, actor, context)
   }
 
   return { clientId: created.clientId, email: created.email, name: created.name }
@@ -181,14 +181,24 @@ async function tellTheCustomer(params: {
   return 'told'
 }
 
-async function recordInviteSent(
+/**
+ * Filed under NO organization, both of them: they concern the LOGIN, which
+ * belongs to none (ADR 56), and no seller's audit view shows them.
+ *
+ * INVITE_SENT only when a set-password link was issued; LOGIN_REMINDER_SENT
+ * when an activated login was told "log in as usual" and no credential left
+ * the building (owner's decision, round 7). The operator can then answer
+ * "when did a working link go out?" from the action alone.
+ */
+async function recordWhatWasSent(
+  told: 'invited' | 'told',
   userId: string,
   email: string,
   actor: Actor,
   context: RequestContext
 ): Promise<void> {
   await record({
-    action: AuditAction.INVITE_SENT,
+    action: told === 'invited' ? AuditAction.INVITE_SENT : AuditAction.LOGIN_REMINDER_SENT,
     resource: AuditResource.USER,
     userId: actor.userId,
     organizationId: null,
@@ -197,41 +207,6 @@ async function recordInviteSent(
     ipAddress: context.ip,
     userAgent: context.userAgent
   })
-}
-
-/**
- * A fixed-window counter in Redis: the first hit starts the window, later
- * hits do not extend it (a client that retries automatically is not locked
- * out for ever). Throws 429 with the window's REAL remaining time.
- *
- * Fails closed: if Redis answers something that is not a count, the request
- * is refused rather than waved through uncounted.
- */
-async function spend(key: string, limit: number, windowSeconds: number): Promise<void> {
-  const count = await redis.incr(key)
-  if (!Number.isInteger(count) || count < 1) throw new Error(`Rate counter ${key} returned ${count}`)
-  if (count === 1) await redis.expire(key, windowSeconds)
-  if (count > limit) {
-    const ttl = await redis.ttl(key)
-    throw new RateLimitError(ttl > 0 ? ttl : windowSeconds)
-  }
-}
-
-/**
- * Emails a seller can make us send to people it names, per day (audit M2).
- *
- * Every customer email goes out from Fakturly's verified domain, under a
- * name the seller sets itself. A seller turned phisher — or an admin
- * session in the wrong hands — could otherwise use POST /clients and
- * resend-invite to mail thousands of strangers as us, and the provider
- * would suspend the account for EVERY tenant. Generous for real work: a
- * small business adds a handful of customers a day.
- */
-const CUSTOMER_EMAILS_PER_DAY = 200
-
-async function spendCustomerEmail(organizationId: string): Promise<void> {
-  const day = new Date().toISOString().slice(0, 10)
-  await spend(`fakturly:org:customer-emails:${organizationId}:${day}`, CUSTOMER_EMAILS_PER_DAY, 2 * 24 * 60 * 60)
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -251,7 +226,8 @@ const RESEND_WINDOW_SECONDS = 60 * 60
  * a 422 would tell B that the address is an active Fakturly customer of some
  * OTHER seller — exactly what the identical 201 hides. So a pending login
  * gets a fresh invite, an activated one gets "log in as usual" again, and the
- * caller cannot tell which happened. Both are audited the same way.
+ * caller cannot tell which happened. Neither audit row is in any seller's
+ * view, so the two actions (recordWhatWasSent) tell the caller nothing.
  *
  * The limit is counted AFTER the ownership check, per customer record: keyed
  * on an id another organization could name, seller B could use up seller A's
@@ -268,14 +244,14 @@ export async function resendInvite(
   await spend(`fakturly:invite:resend:${customer.clientId}`, RESEND_LIMIT, RESEND_WINDOW_SECONDS)
   await spendCustomerEmail(actor.organizationId)
 
-  await tellTheCustomer({
+  const told = await tellTheCustomer({
     login: customer.login,
     userId: customer.userId,
     email: customer.email,
     clientName: customer.clientName,
     seller: await sellerOfActor(actor)
   })
-  await recordInviteSent(customer.userId, customer.email, actor, context)
+  await recordWhatWasSent(told, customer.userId, customer.email, actor, context)
 }
 
 // ─────────────────────────────────────────────────────────────

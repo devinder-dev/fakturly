@@ -1640,8 +1640,8 @@ cross-tenant test suite with a coverage guard (later).
     refuses invisible and direction-changing characters (L4: `\p{Cf}`,
     `\p{Zl}`, `\p{Zp}` as well as `\p{Cc}`), and a seller can make us send
     at most 200 customer emails a day (POST /clients and resend-invite,
-    counted before anything is created). **Open for the owner:** should a
-    name change need operator approval?
+    counted before anything is created). The owner then decided the name
+    is operator-only altogether (round 7, below).
   - *L1 — resend makes the timing difference repeatable.* A pending login
     costs two database writes more than an activated one; resend gives 3
     samples an hour per record instead of one. Accepted for now: a few
@@ -1651,11 +1651,9 @@ cross-tenant test suite with a coverage guard (later).
   - *L2 — another seller's resends void a pending invite.* As any invite
     does (phase 2, accepted). With H1 fixed, the voiding link is no longer
     a way to obtain the new one.
-  - *L3 — `INVITE_SENT` is recorded even when no link was issued.* Kept:
-    it was the owner's decision, and such rows are in no seller's view, so
-    a distinct action would hide nothing from sellers either. The operator
-    can tell when a credential was issued from `PasswordToken.createdAt`.
-    The row now carries the user agent too.
+  - *L3 — `INVITE_SENT` is recorded even when no link was issued.* Kept
+    at the time; the owner changed it in round 7 (`LOGIN_REMINDER_SENT`,
+    below). The row now carries the user agent too.
   - *Info items done:* a trigger (`invoice_seller_frozen`) makes an issued
     invoice's seller unchangeable in the database, not only absent from
     the code's writes; the portal shows the seller's name as the invoice
@@ -1664,6 +1662,64 @@ cross-tenant test suite with a coverage guard (later).
     *Left:* a seller that removes its VAT number can still issue invoices
     with VAT (a mervärdesskattelagen question, not a security one — wave 3);
     the demo seed's back-dating `transaction.updateMany` is phase 6's.
+
+**Round 7 — review of phase 4 (1 high, 2 medium, 7 low; three owner decisions):**
+
+- **No email a seller can trigger bypasses the limits (high).** Every
+  email a tenant can cause goes out from our verified domain; one way
+  around the caps is one way to get the account suspended for every tenant.
+  - *Change notices:* the one to the PREVIOUS company address carries no
+    text an admin chose — the organisationsnummer, the NAMES of the fields
+    that changed, and what to do. That address was itself picked by an
+    admin; "change the email to a stranger's, change it again" otherwise
+    mails the stranger the admin's words. The values, from → to, go only to
+    the organization's admins. At most 5 notices per organization a day;
+    beyond that the change is still saved and audited, and the skipped
+    notice is logged at error level (and sent to Sentry).
+  - *Reminders:* at most one per invoice per 24 hours, enforced in the
+    WHERE of the write (`reminderSentAt` older than a day), so two clicks
+    at once cannot both send; 429 with the time left. Each reminder counts
+    toward the 200 customer emails a day.
+  - *Not counted:* the email that goes with SENDING an invoice. Each one
+    issues a numbered document, to a customer already counted when added,
+    and month-end billing of a few hundred customers is ordinary work.
+- **The company name is operator-only (owner).** Every email we send for a
+  seller carries it, from our domain; a tenant able to rename itself
+  "Skatteverket" could phish in our name. `PATCH /organization` refuses
+  `name` with a 400, like the organisationsnummer. The operator renames on
+  request with `bun run org:rename --org-number … --name …`, after checking
+  the name is the company's; audited as `ORGANIZATION_CHANGED` (no acting
+  user, details from → to), under the organization, so its admins see it.
+  Names and addresses also refuse the blank-looking fillers that are
+  letters to Unicode but print as nothing (U+115F, U+1160, U+3164, U+FFA0,
+  U+2800).
+- **`LOGIN_REMINDER_SENT` (owner).** A resend to an activated login, which
+  issues no link, is no longer `INVITE_SENT`. `INVITE_SENT` now means
+  exactly "a set-password link went out". Both stay under no organization.
+- **An issued invoice never becomes a draft again** (low): the trigger
+  (now `invoice_issued_frozen`, migration `20261210090000`) refuses
+  `status` going back to `DRAFT`, the way around the seller freeze.
+- **Rate counters are atomic** (low): one Lua script does INCR and sets
+  the expiry when the key has none — a lost EXPIRE can no longer leave a
+  counter that never resets, and an old one heals on its next use.
+- **`PATCH /organization` is strict** (low): an unknown key is a 400, never
+  a 200 for a change that did not happen. The bankgiro's last digit must
+  be a valid Luhn check digit (create and update share the rule). The demo's
+  `123-4567` fails it on purpose — nobody can pay it — so the demo seed
+  writes it past the schema; no PATCH can set it.
+- **A paid old link blocks new ones until the webhook lands** (low). When
+  Stripe reports the replaced link paid, a per-invoice marker (30 minutes)
+  answers every new request 422 "Betalningen registreras – försök igen om
+  en stund." Once the webhook marks the invoice PAID, the precise "already
+  paid" takes over; if the payment later fails, the marker lapses.
+- **The audit's "from" is read under the update's row lock** (low):
+  `SELECT … FOR UPDATE` in the same transaction as the UPDATE, so two
+  concurrent PATCHes audit a chain, not two changes "from" the same value.
+  The notice after the commit never throws (logged, Sentry).
+- **DEMO_MODE: `PATCH /organization` answers 403** (low). The demo's
+  company is shared by every visitor and its PDFs are public: one visitor's
+  real bankgiro on them would take the next visitor's money. Phase 5 shows
+  the settings page read-only in demo mode.
 
 **Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
 scoped is left printing another tenant's details. The release still waits
