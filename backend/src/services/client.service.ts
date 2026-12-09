@@ -9,13 +9,16 @@
 
 import { generateTemporaryPassword, hashPassword } from './password.service.ts'
 import { issuePasswordToken, buildSetPasswordUrl } from './passwordToken.service.ts'
-import { sendInviteEmail, sendCustomerAddedEmail } from './email.service.ts'
+import { sendInviteEmail, sendCustomerAddedEmail, type Seller } from './email.service.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
+import * as organizationRepository from '../repositories/organization.repository.ts'
+import type { LoginState } from '../repositories/client.repository.ts'
+import { redis } from '../lib/redis.ts'
 import type { ClientRecord, ListClientsResult } from '../repositories/client.repository.ts'
 import type { RequestContext } from './auth.service.ts'
 import { env } from '../lib/env.ts'
-import { NotFoundError, ForbiddenError } from '../lib/errors.ts'
+import { NotFoundError, ForbiddenError, RateLimitError } from '../lib/errors.ts'
 import type { Actor, AuthenticatedUser } from '../types/auth.ts'
 
 export type CreateClientInput = {
@@ -100,55 +103,143 @@ export async function createClient(
   // sending fails, the client is still created and the email can be resent;
   // rolling back a customer because a mail server was briefly down would be
   // absurd. The email functions never throw, and log the attempt either way.
-  if (created.login === 'created' || created.login === 'existing-pending') {
-    // A pending login gets an invite exactly like a new one. Its earlier
-    // invite may have expired, and "log in as usual" would strand someone
-    // who never chose a password. issuePasswordToken invalidates any
-    // earlier link first, so only the newest one works.
-    const invite = await issuePasswordToken(created.userId, 'INVITE')
+  const told = await tellTheCustomer({
+    login: created.login,
+    userId: created.userId,
+    email: created.email,
+    clientName: created.name,
+    seller: await sellerOfActor(actor)
+  })
 
-    await sendInviteEmail({
-      to: created.email,
-      clientName: created.name,
-      setPasswordUrl: buildSetPasswordUrl(invite.token),
-      expiresAt: invite.expiresAt,
-      userId: created.userId
-    })
-
+  if (told === 'invited') {
     // Filed under NO organization, on purpose. The invite concerns the
     // LOGIN, which belongs to none (ADR 56) — and filed under this
     // organization, it would be the one row in this admin's audit trail that
     // appears only when the address was brand new: the same "did they
     // already exist?" leak the identical 201 exists to prevent.
-    await record({
-      action: AuditAction.INVITE_SENT,
-      resource: AuditResource.USER,
-      userId: actor.userId,
-      organizationId: null,
-      resourceId: created.userId,
-      email: created.email,
-      ipAddress: context.ip
-    })
-  } else {
-    // Exactly ONE email in every branch, so the request does the same work
-    // whatever the address already was: response time cannot tell them
-    // apart either. (What remains — the invite's token write — is a few
-    // milliseconds against an email send's hundreds; ADR 56.)
-    //
-    // A staff login elsewhere gets the same news without the portal link:
-    // one login has one role, so it cannot open the customer portal, and
-    // pointing it there would only mislead. Its invoices arrive by email,
-    // as anyone's do.
-    await sendCustomerAddedEmail({
-      to: created.email,
-      clientName: created.name,
-      organizationName: created.organizationName,
-      loginUrl: created.login === 'existing-client' ? `${env.FRONTEND_URL}/login` : null,
-      userId: created.userId
-    })
+    await recordInviteSent(created.userId, created.email, actor, context)
   }
 
   return { clientId: created.clientId, email: created.email, name: created.name }
+}
+
+/** This admin's organization, as the Seller its customer emails speak for. */
+async function sellerOfActor(actor: Actor): Promise<Seller> {
+  const organization = await organizationRepository.findOrganizationById(actor.organizationId)
+  if (!organization) throw new NotFoundError('Organisationen')
+  return { name: organization.name, replyTo: organization.email }
+}
+
+/**
+ * Sends the ONE email a person gets when a seller has them as a customer,
+ * decided by how their login stands. Shared by provisioning and by resending,
+ * so the two can never treat the same login differently.
+ *
+ *   created / existing-pending → an invite to set a password. A pending
+ *     login's earlier link may have expired, and "log in as usual" would
+ *     strand someone who never chose a password. issuePasswordToken voids any
+ *     earlier link first, so only the newest one works.
+ *   existing-client → "this seller has you as a customer, log in as usual".
+ *     No token, no password change: the person already has one.
+ *   existing-staff → the same news without the portal link. One login has
+ *     one role, so a staff login cannot open the customer portal.
+ *
+ * Exactly one email in every branch, so a request does the same work
+ * whatever the address already was: response time cannot tell them apart
+ * either. (What remains — the invite's token write — is a few milliseconds
+ * against an email send's hundreds; ADR 56.)
+ */
+async function tellTheCustomer(params: {
+  login: 'created' | LoginState
+  userId: string
+  email: string
+  clientName: string
+  seller: Seller
+}): Promise<'invited' | 'told'> {
+  if (params.login === 'created' || params.login === 'existing-pending') {
+    const invite = await issuePasswordToken(params.userId, 'INVITE')
+    await sendInviteEmail({
+      to: params.email,
+      clientName: params.clientName,
+      seller: params.seller,
+      setPasswordUrl: buildSetPasswordUrl(invite.token),
+      expiresAt: invite.expiresAt,
+      userId: params.userId
+    })
+    return 'invited'
+  }
+
+  await sendCustomerAddedEmail({
+    to: params.email,
+    clientName: params.clientName,
+    seller: params.seller,
+    loginUrl: params.login === 'existing-client' ? `${env.FRONTEND_URL}/login` : null,
+    userId: params.userId
+  })
+  return 'told'
+}
+
+async function recordInviteSent(
+  userId: string,
+  email: string,
+  actor: Actor,
+  context: RequestContext
+): Promise<void> {
+  await record({
+    action: AuditAction.INVITE_SENT,
+    resource: AuditResource.USER,
+    userId: actor.userId,
+    organizationId: null,
+    resourceId: userId,
+    email,
+    ipAddress: context.ip
+  })
+}
+
+// ─────────────────────────────────────────────────────────────
+// Resending an invite
+// ─────────────────────────────────────────────────────────────
+
+/** Per customer record: enough for "it went to spam, send it again". */
+const RESEND_LIMIT = 3
+const RESEND_WINDOW_SECONDS = 60 * 60
+
+/**
+ * Sends a customer's email again — the SAME answer (202) whatever their
+ * login is (owner's decision, 2026-12-08; ADR 56).
+ *
+ * A 422 "already activated" was the plan, and it would have been an oracle:
+ * seller B can add any address (identical 201) and call resend at once, and
+ * a 422 would tell B that the address is an active Fakturly customer of some
+ * OTHER seller — exactly what the identical 201 hides. So a pending login
+ * gets a fresh invite, an activated one gets "log in as usual" again, and the
+ * caller cannot tell which happened. Both are audited the same way.
+ *
+ * The limit is counted AFTER the ownership check, per customer record: keyed
+ * on an id another organization could name, seller B could use up seller A's
+ * resends without ever seeing the customer.
+ */
+export async function resendInvite(
+  clientId: string,
+  actor: Actor,
+  context: RequestContext = {}
+): Promise<void> {
+  const customer = await clientRepository.findClientLogin(actor.organizationId, clientId)
+  if (!customer) throw new NotFoundError('Kunden')
+
+  const key = `fakturly:invite:resend:${customer.clientId}`
+  const results = await redis.multi().incr(key).expire(key, RESEND_WINDOW_SECONDS).exec()
+  const attempts = Number(results?.[0]?.[1] ?? 0)
+  if (attempts > RESEND_LIMIT) throw new RateLimitError(RESEND_WINDOW_SECONDS)
+
+  await tellTheCustomer({
+    login: customer.login,
+    userId: customer.userId,
+    email: customer.email,
+    clientName: customer.clientName,
+    seller: await sellerOfActor(actor)
+  })
+  await recordInviteSent(customer.userId, customer.email, actor, context)
 }
 
 // ─────────────────────────────────────────────────────────────

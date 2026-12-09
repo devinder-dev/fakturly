@@ -39,7 +39,20 @@ export type ProvisionedClient = {
    *                        without a portal link, which that login cannot use
    * Internal only: the HTTP response is identical in every case.
    */
-  login: 'created' | 'existing-pending' | 'existing-client' | 'existing-staff'
+  login: 'created' | LoginState
+}
+
+/** How a login that already exists stands. See ProvisionedClient.login. */
+export type LoginState = 'existing-pending' | 'existing-client' | 'existing-staff'
+
+/**
+ * One rule for "which kind of login is this", used by provisioning AND by
+ * resending an invite. Two copies would drift, and the drift would be a
+ * difference in what a seller can observe about someone else's customer.
+ */
+export function loginStateOf(user: { role: string; passwordSetAt: Date | null }): LoginState {
+  if (user.role !== 'CLIENT') return 'existing-staff'
+  return user.passwordSetAt === null ? 'existing-pending' : 'existing-client'
 }
 
 /**
@@ -98,14 +111,7 @@ export async function provisionClient(
       email: user.email,
       name: client.name,
       organizationName: client.organization.name,
-      login:
-        inserted.count === 1
-          ? 'created'
-          : user.role !== 'CLIENT'
-            ? 'existing-staff'
-            : user.passwordSetAt === null
-              ? 'existing-pending'
-              : 'existing-client'
+      login: inserted.count === 1 ? 'created' : loginStateOf(user)
     }
   })
 }
@@ -147,6 +153,45 @@ export async function findClientById(
     where: { id_organizationId: { id, organizationId } },
     select: clientSelect
   })
+}
+
+export type ClientLogin = {
+  clientId: string
+  clientName: string
+  userId: string
+  /** The LOGIN's address — where an invite for it may go, and nowhere else. */
+  email: string
+  login: LoginState
+}
+
+/**
+ * The login behind one of this organization's customers, or null — also for
+ * another organization's id. For resending an invite.
+ *
+ * Returns the login's own email, not the customer record's. They are the same
+ * today (a customer's email cannot be edited), but a set-password link must
+ * only ever go to the address that owns the login.
+ */
+export async function findClientLogin(
+  organizationId: string,
+  clientId: string
+): Promise<ClientLogin | null> {
+  const client = await prisma.client.findUnique({
+    where: { id_organizationId: { id: clientId, organizationId } },
+    select: {
+      id: true,
+      name: true,
+      user: { select: { id: true, email: true, role: true, passwordSetAt: true } }
+    }
+  })
+  if (!client) return null
+  return {
+    clientId: client.id,
+    clientName: client.name,
+    userId: client.user.id,
+    email: client.user.email,
+    login: loginStateOf(client.user)
+  }
 }
 
 /**

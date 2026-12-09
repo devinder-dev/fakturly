@@ -139,3 +139,14 @@ export async function updateClient(request: FastifyRequest, reply: FastifyReply)
 
   return reply.code(200).send({ client: toPublicClient(updated) })
 }
+
+export async function resendInvite(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = idParamSchema.parse(request.params)
+  const admin = requireCaller(request)
+
+  await clientService.resendInvite(id, toActor(admin), requestContext(request))
+
+  // 202 Accepted and nothing else: the body must not say WHICH email went
+  // out, or whether a password link did.
+  return reply.code(202).send({ status: 'accepted' })
+}

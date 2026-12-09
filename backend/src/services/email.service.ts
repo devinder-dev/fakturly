@@ -12,10 +12,37 @@ import { prisma } from '../lib/prisma.ts'
 import { formatOre } from '../lib/money.ts'
 import type { EmailType } from '../generated/prisma/client.ts'
 
+/**
+ * The company an email speaks for (ADR 56, phase 4). Every invoice email is
+ * from a SELLER, and a customer of two sellers must be able to tell whose
+ * invoice this is — "Faktura 2026-0001 från Fakturly" no longer says.
+ *
+ * name: as printed on the invoice (its frozen seller), so the email and the
+ * PDF agree. replyTo: the organization's CURRENT address — a reply is
+ * operational, and last year's inbox may no longer be read.
+ */
+export type Seller = {
+  name: string
+  replyTo: string
+}
+
+/**
+ * The Seller for an email about an invoice: its frozen name (null only on a
+ * draft, which is never emailed — the organization's name stands in) and the
+ * organization's current address for replies.
+ */
+export function sellerOf(
+  invoice: { sellerName: string | null },
+  organization: { name: string; email: string }
+): Seller {
+  return { name: invoice.sellerName ?? organization.name, replyTo: organization.email }
+}
+
 type LoggedSend = {
   to: string
   subject: string
   text: string
+  replyTo?: string | undefined
   type: EmailType
   userId?: string | undefined
   invoiceId?: string | undefined
@@ -32,7 +59,8 @@ async function sendAndLog(message: LoggedSend): Promise<boolean> {
   const result = await sendEmail({
     to: message.to,
     subject: message.subject,
-    text: message.text
+    text: message.text,
+    replyTo: message.replyTo
   })
 
   try {
@@ -73,22 +101,26 @@ async function sendAndLog(message: LoggedSend): Promise<boolean> {
 export async function sendInviteEmail(params: {
   to: string
   clientName: string
+  /** Who invited them. Without it the email is from "Fakturly", a name the
+   * customer has never heard of — which reads exactly like phishing. */
+  seller: Seller
   setPasswordUrl: string
   expiresAt: Date
   userId: string
 }): Promise<boolean> {
-  const expires = params.expiresAt.toLocaleDateString('sv-SE')
+  const expires = params.expiresAt.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })
 
   return sendAndLog({
     to: params.to,
     type: 'INVITE',
     userId: params.userId,
-    subject: 'Välkommen till Fakturly — välj ditt lösenord',
+    replyTo: params.seller.replyTo,
+    subject: `${params.seller.name} har bjudit in dig till Fakturly — välj ditt lösenord`,
     text: [
       `Hej ${params.clientName},`,
       '',
-      'Ett konto har skapats åt dig i Fakturly, där du kan se dina fakturor',
-      'och betalningsstatus.',
+      `${params.seller.name} har bjudit in dig till Fakturly, där du kan se`,
+      'dina fakturor och deras betalningsstatus.',
       '',
       'Välj ditt lösenord här:',
       params.setPasswordUrl,
@@ -117,28 +149,30 @@ export async function sendInviteEmail(params: {
 export async function sendCustomerAddedEmail(params: {
   to: string
   clientName: string
-  organizationName: string
+  seller: Seller
   loginUrl: string | null
   userId: string
 }): Promise<boolean> {
+  const organizationName = params.seller.name
   const where = params.loginUrl
     ? [
         'Du har redan ett konto i Fakturly, så du behöver inte göra något —',
-        `fakturor från ${params.organizationName} visas nu när du loggar in med`,
+        `fakturor från ${organizationName} visas nu när du loggar in med`,
         'ditt vanliga lösenord:',
         params.loginUrl
       ]
-    : [`Fakturor från ${params.organizationName} skickas till den här e-postadressen.`]
+    : [`Fakturor från ${organizationName} skickas till den här e-postadressen.`]
 
   return sendAndLog({
     to: params.to,
     type: 'CUSTOMER_ADDED',
     userId: params.userId,
-    subject: `${params.organizationName} har lagt till dig som kund i Fakturly`,
+    replyTo: params.seller.replyTo,
+    subject: `${organizationName} har lagt till dig som kund i Fakturly`,
     text: [
       `Hej ${params.clientName},`,
       '',
-      `${params.organizationName} har lagt till dig som kund.`,
+      `${organizationName} har lagt till dig som kund.`,
       ...where,
       '',
       'Om du inte känner igen avsändaren kan du ignorera det här mejlet.',
@@ -190,6 +224,7 @@ export async function sendPasswordResetEmail(params: {
 export async function sendReminderEmail(params: {
   to: string
   clientName: string
+  seller: Seller
   invoiceNumber: string
   /** Everything owed now: gross, interest and any reminder fee. */
   amountOre: number
@@ -205,8 +240,9 @@ export async function sendReminderEmail(params: {
   return sendAndLog({
     to: params.to,
     type: 'REMINDER',
+    replyTo: params.seller.replyTo,
     invoiceId: params.invoiceId,
-    subject: `Påminnelse: faktura ${params.invoiceNumber}`,
+    subject: `Påminnelse: faktura ${params.invoiceNumber} från ${params.seller.name}`,
     text: [
       `Hej ${params.clientName},`,
       '',
@@ -232,7 +268,7 @@ export async function sendReminderEmail(params: {
       'Har du redan betalat kan du bortse från det här mejlet.',
       '',
       'Vänliga hälsningar,',
-      'Fakturly'
+      params.seller.name
     ].join('\n')
   })
 }
@@ -247,6 +283,7 @@ export async function sendReminderEmail(params: {
 export async function sendOverdueNoticeEmail(params: {
   to: string
   clientName: string
+  seller: Seller
   invoiceNumber: string
   amountOre: number
   lateFeeOre: number
@@ -257,8 +294,9 @@ export async function sendOverdueNoticeEmail(params: {
   return sendAndLog({
     to: params.to,
     type: 'OVERDUE_NOTICE',
+    replyTo: params.seller.replyTo,
     invoiceId: params.invoiceId,
-    subject: `Förfallen faktura ${params.invoiceNumber}`,
+    subject: `Förfallen faktura ${params.invoiceNumber} från ${params.seller.name}`,
     text: [
       `Hej ${params.clientName},`,
       '',
@@ -276,7 +314,7 @@ export async function sendOverdueNoticeEmail(params: {
       'Har du redan betalat, eller stämmer något inte, hör gärna av dig.',
       '',
       'Vänliga hälsningar,',
-      'Fakturly'
+      params.seller.name
     ].join('\n')
   })
 }
@@ -291,6 +329,7 @@ export async function sendOverdueNoticeEmail(params: {
 export async function sendPaymentConfirmationEmail(params: {
   to: string
   clientName: string
+  seller: Seller
   invoiceNumber: string
   amountOre: number
   currency: string
@@ -299,8 +338,9 @@ export async function sendPaymentConfirmationEmail(params: {
   return sendAndLog({
     to: params.to,
     type: 'PAYMENT_CONFIRMED',
+    replyTo: params.seller.replyTo,
     invoiceId: params.invoiceId,
-    subject: `Betalning mottagen — faktura ${params.invoiceNumber}`,
+    subject: `Betalning mottagen — faktura ${params.invoiceNumber} från ${params.seller.name}`,
     text: [
       `Hej ${params.clientName},`,
       '',
@@ -311,7 +351,7 @@ export async function sendPaymentConfirmationEmail(params: {
       'Fakturan är nu markerad som betald. Du behöver inte göra något mer.',
       '',
       'Vänliga hälsningar,',
-      'Fakturly'
+      params.seller.name
     ].join('\n')
   })
 }
@@ -320,6 +360,7 @@ export async function sendPaymentConfirmationEmail(params: {
 export async function sendInvoiceEmail(params: {
   to: string
   clientName: string
+  seller: Seller
   invoiceNumber: string
   grossTotalOre: number
   currency: string
@@ -329,8 +370,9 @@ export async function sendInvoiceEmail(params: {
   return sendAndLog({
     to: params.to,
     type: 'INVOICE_SENT',
+    replyTo: params.seller.replyTo,
     invoiceId: params.invoiceId,
-    subject: `Faktura ${params.invoiceNumber} från Fakturly`,
+    subject: `Faktura ${params.invoiceNumber} från ${params.seller.name}`,
     text: [
       `Hej ${params.clientName},`,
       '',
@@ -342,7 +384,7 @@ export async function sendInvoiceEmail(params: {
       'Du kan se fakturan när du loggar in i Fakturly.',
       '',
       'Vänliga hälsningar,',
-      'Fakturly'
+      params.seller.name
     ].join('\n')
   })
 }

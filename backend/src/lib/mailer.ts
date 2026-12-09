@@ -20,6 +20,13 @@ export type EmailMessage = {
   /** Plain text. Every email we send has a text part — see the note below. */
   text: string
   html?: string | undefined
+  /**
+   * Where the customer's reply goes: the SELLER, not us. The From address
+   * stays EMAIL_FROM (our verified sending domain — a seller's own domain
+   * would fail SPF/DKIM and land in spam); Reply-To is how "answer this
+   * invoice" still reaches the company that sent it.
+   */
+  replyTo?: string | undefined
 }
 
 export type SendResult = {
@@ -51,7 +58,8 @@ async function sendViaResend(message: EmailMessage): Promise<SendResult> {
       to: message.to,
       subject: message.subject,
       text: message.text,
-      ...(message.html ? { html: message.html } : {})
+      ...(message.html ? { html: message.html } : {}),
+      ...(message.replyTo ? { replyTo: message.replyTo } : {})
     })
 
     if (result.error) {
@@ -90,6 +98,7 @@ function sendViaConsole(message: EmailMessage): SendResult {
         '┌─ EMAIL (no RESEND_API_KEY — not actually sent) ─────────────',
         `│ To:      ${message.to}`,
         `│ Subject: ${message.subject}`,
+        ...(message.replyTo ? [`│ Reply-To: ${message.replyTo}`] : []),
         '├─────────────────────────────────────────────────────────────',
         printableBody(message.text)
           .split('\n')

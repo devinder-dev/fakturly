@@ -7,8 +7,9 @@ import { calculateLine, sumLines, REMINDER_FEE_ORE, stockholmYear } from '../lib
 import { allocateInvoiceNumber } from '../repositories/invoiceNumber.repository.ts'
 import * as invoiceRepository from '../repositories/invoice.repository.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
+import * as organizationRepository from '../repositories/organization.repository.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
-import { sendInvoiceEmail } from './email.service.ts'
+import { sendInvoiceEmail, sellerOf } from './email.service.ts'
 import { getEmailQueue } from '../jobs/queues.ts'
 import { NotFoundError, BusinessRuleError } from '../lib/errors.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
@@ -273,10 +274,12 @@ export async function sendInvoice(
   // transaction: the invoice IS sent whether or not the mail server is up,
   // and the email service records the attempt either way.
   const client = await clientRepository.findClientById(actor.organizationId, updated.clientId)
-  if (client) {
+  const organization = await organizationRepository.findOrganizationById(actor.organizationId)
+  if (client && organization) {
     await sendInvoiceEmail({
       to: client.email,
       clientName: client.name,
+      seller: sellerOf(updated, organization),
       invoiceNumber: updated.invoiceNumber,
       grossTotalOre: updated.grossTotalOre,
       currency: updated.currency,

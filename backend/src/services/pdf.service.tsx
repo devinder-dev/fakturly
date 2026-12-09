@@ -1,7 +1,8 @@
 // pdf.service.ts — renders an invoice to PDF bytes.
 //
 // Sits in the service layer because it decides WHAT goes on the document:
-// which client, which seller details, which reference number. The layout
+// which client, which seller details (frozen on an issued invoice, current
+// on a draft), which reference number and terms. The layout
 // itself is in pdf/InvoiceDocument.tsx and knows nothing about the database.
 //
 // Nothing is stored. The PDF is produced on every request from the invoice
@@ -13,21 +14,78 @@ import { renderToBuffer } from '@react-pdf/renderer'
 import { InvoiceDocument, type SellerDetails } from '../pdf/InvoiceDocument.tsx'
 import { ocrReference } from '../lib/ocr.ts'
 import { REMINDER_FEE_ORE } from '../lib/money.ts'
-import { env } from '../lib/env.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
+import * as organizationRepository from '../repositories/organization.repository.ts'
+import type { OrganizationRecord } from '../repositories/organization.repository.ts'
 import { NotFoundError } from '../lib/errors.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 
-/** The seller, from configuration. One place, so every PDF agrees. */
-export function sellerDetails(): SellerDetails {
-  return {
-    name: env.COMPANY_NAME,
-    address: env.COMPANY_ADDRESS,
-    orgNumber: env.COMPANY_ORG_NUMBER,
-    vatNumber: env.COMPANY_VAT_NUMBER,
-    email: env.COMPANY_EMAIL,
-    bankgiro: env.COMPANY_BANKGIRO
+/**
+ * Whose name goes on the document (ADR 56, phase 4).
+ *
+ * An ISSUED invoice prints the seller frozen on it when it was issued, never
+ * the organization's current details: it is a legal document, and a company
+ * that moves must not rewrite the address on what it sent last year. A DRAFT
+ * has not been issued, so it previews the organization as it is now.
+ *
+ * Throws rather than falling back when an issued invoice has no snapshot.
+ * The database's CHECK makes that impossible; if it ever happened, printing
+ * today's details on an old invoice would be a silent forgery, and a 500 is
+ * the honest answer.
+ */
+export function sellerFor(invoice: InvoiceRecord, organization: OrganizationRecord): SellerDetails {
+  if (invoice.status === 'DRAFT') {
+    return {
+      name: organization.name,
+      address: organization.address,
+      orgNumber: organization.orgNumber,
+      vatNumber: organization.vatNumber,
+      email: organization.email,
+      bankgiro: organization.bankgiro,
+      fSkatt: organization.fSkatt
+    }
   }
+
+  const {
+    sellerName: name,
+    sellerAddress: address,
+    sellerOrgNumber: orgNumber,
+    sellerEmail: email,
+    sellerFSkatt: fSkatt
+  } = invoice
+  if (name === null || address === null || orgNumber === null || email === null || fSkatt === null) {
+    throw new Error(`Issued invoice ${invoice.id} has no seller snapshot`)
+  }
+  return {
+    name,
+    address,
+    orgNumber,
+    vatNumber: invoice.sellerVatNumber,
+    email,
+    bankgiro: invoice.sellerBankgiro,
+    fSkatt
+  }
+}
+
+/** A date as the calendar in Sweden shows it, whatever the server's zone. */
+const STOCKHOLM_DAY = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Stockholm',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+})
+
+/**
+ * Payment terms in whole days: from the date printed as "Fakturadatum" to
+ * the date printed as "Förfallodatum".
+ *
+ * Counted on the two calendar dates, not on the timestamps: an invoice issued
+ * at 15:00 and due at midnight 30 days later is "30 dagar", not 29.4. The
+ * stated terms must agree with the two dates printed above them.
+ */
+export function termsInDays(issueDate: Date, dueDate: Date): number {
+  const day = (value: Date) => Date.parse(`${STOCKHOLM_DAY.format(value)}T00:00:00Z`)
+  return Math.max(0, Math.round((day(dueDate) - day(issueDate)) / 86_400_000))
 }
 
 export type RenderedPdf = {
@@ -51,12 +109,19 @@ export async function renderInvoicePdf(invoice: InvoiceRecord): Promise<Rendered
   if (!client) {
     throw new NotFoundError('Kunden')
   }
+  // The invoice's OWN organization — never the caller's. A customer of two
+  // sellers downloading seller B's invoice must get B on it.
+  const organization = await organizationRepository.findOrganizationById(invoice.organizationId)
+  if (!organization) {
+    throw new NotFoundError('Organisationen')
+  }
 
   const bytes = await renderToBuffer(
     <InvoiceDocument
       invoice={invoice}
       client={client}
-      seller={sellerDetails()}
+      seller={sellerFor(invoice, organization)}
+      termsDays={termsInDays(invoice.issueDate, invoice.dueDate)}
       ocrReference={ocrReference(invoice.invoiceNumber)}
       reminderFeeOre={REMINDER_FEE_ORE}
     />

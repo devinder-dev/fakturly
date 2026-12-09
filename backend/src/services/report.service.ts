@@ -362,7 +362,11 @@ export async function sieExport(
 
   return {
     bytes: encodeCp437(text),
-    filename: `fakturly-${year}.se`,
+    // Whose books, by organisationsnummer — an accountant importing files
+    // for several companies can tell them apart. Digits only, never the
+    // name: this lands in a Content-Disposition header, where a quote or a
+    // line break in a company name would break or forge the header.
+    filename: `${organization.orgNumber.replace(/\D/g, '')}-${year}.se`,
     verificationCount: verifications.length,
     skipped
   }

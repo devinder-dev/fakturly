@@ -1458,7 +1458,10 @@ cross-tenant test suite with a coverage guard (later).
   failed logins for unknown addresses, a customer's own actions) are in no
   admin's view; they are the operator's, in the database. Accepted cost: an
   admin cannot see in the log that an invite went out. Phase 5's clients
-  page shows "inbjudan ej accepterad" from a boolean instead.
+  page shows "inbjudan ej accepterad" from a boolean instead — **per
+  customer record, not per login** (see phase 4: a per-login flag would tell
+  seller B that an address it just added is another seller's active
+  customer).
 - **Customers never see a DRAFT** (owner's decision). The rule is a `NOT`
   condition, not `status: { not: 'DRAFT' }`: the portal list spreads the
   query string's `status` over its scope, and a `status` key there would
@@ -1538,10 +1541,86 @@ cross-tenant test suite with a coverage guard (later).
     digit ≥ 2, so it is refused. Allowing it later must follow ADR 58's rules
     for personnummer (stored keyed-hashed for lookup, never logged or shown).
 
-**Not safe to deploy on its own:** after phase 3 every read and write is
-scoped, but a second organization's invoices still print the seller from
-`env.COMPANY_*` — its PDFs and emails name the wrong company.
-Phase 4 closes that. No deploy between phases.
+**Phase 4 — the seller comes from the organization:**
+
+- **`env.COMPANY_*` is gone.** One seller for every tenant was wrong for all
+  but one of them. Removed from `env.ts`, `.env.example` and the docs.
+- **An issued invoice keeps the seller it was issued with.** Seven nullable
+  `seller*` columns on `Invoice` (name, organisationsnummer, VAT number,
+  address, email, bankgiro, F-skatt). `markSent` and `createCreditNote`
+  copy them from the organization inside the issuing transaction — for
+  `markSent` in the same UPDATE as the status. A CHECK
+  (`Invoice_seller_snapshot_when_issued`) makes an issued invoice without a
+  seller impossible; a future code path that forgot the copy fails loudly.
+  - *Why a copy and not "print the organization":* an issued invoice is a
+    legal document. Printing the current details would rewrite last year's
+    invoices the day the company moves — and they are regenerated on every
+    download (ADR 33), so nothing else would preserve them.
+  - *Why columns, not a table:* exactly one seller per invoice, read with
+    the invoice; a separate table would be a join with no second row.
+  - *A credit note gets the seller as it is when IT is issued,* not the
+    cancelled invoice's: it is a new document of its own date.
+  - *Backfill:* every non-draft invoice from its organization. Before
+    multi-tenancy that was the one placeholder organization, created from
+    `env.ts`'s defaults — what the PDFs printed unless a deployment set
+    `COMPANY_*` (docs/deployment.md says how to check first).
+  - `sellerFor(invoice, organization)` picks: the snapshot once issued, the
+    current organization for a draft (a preview, still editable). An issued
+    invoice without a snapshot THROWS rather than falling back: printing
+    today's details on an old invoice would be a silent forgery.
+- **The PDF:** "Godkänd för F-skatt" only when the seller has it (stated
+  wrongly, it tells the buyer not to withhold tax). The VAT number and the
+  bankgiro block are left out when the seller has none. The terms say the
+  real number of days, counted on the two printed dates. Dates print on
+  Stockholm's calendar, not the server's (Render runs in UTC, so an invoice
+  issued at 00:30 printed the day before).
+- **Emails speak for the seller.** Subject, body and signature name it; the
+  invite says who is inviting (the gap left open in phase 2's review). The
+  name is the invoice's frozen one, so the email and the PDF agree;
+  `Reply-To` is the organization's CURRENT email, because a reply is
+  operational and last year's inbox may be gone. `From` stays `EMAIL_FROM`:
+  a seller's own domain would fail SPF/DKIM. The cross-tenant email worker
+  reads the seller from the invoice's own organization. A password reset
+  concerns the login, which belongs to no seller, and names none.
+- **`GET` / `PATCH /organization`,** ADMIN only, no id in the URL: the
+  organization is the one in the token, so the route cannot be aimed at
+  another tenant. The organisationsnummer is refused with a 400, not
+  dropped silently: a different number is a different company, i.e. a new
+  tenant. A VAT number is checked against the STORED organisationsnummer;
+  `null` removes it, and the bankgiro. Create and update share one rule per
+  field, so a line break refused at creation is refused by a PATCH too.
+  Audited as `ORGANIZATION_UPDATED`, under the organization.
+- **The SIE file is named by organisationsnummer** (`5591234561-2026.se`):
+  an accountant importing several companies can tell them apart. Digits
+  only, never the name — it lands in a `Content-Disposition` header.
+- **`POST /clients/{id}/resend-invite`** — and a change to the plan. The
+  plan said 422 once the login has a password. But seller B can add any
+  address (identical 201) and resend at once: a 422 would tell B that the
+  address is an active customer of another seller, the oracle the identical
+  201 closed. **Owner's decision (2026-12-08): the same 202 always.** A
+  pending login gets a fresh invite (which voids the previous link, as any
+  invite does); an activated one gets "you are a customer of <seller>, log
+  in as usual" again — no token, no password change; a staff login the same
+  without the portal link. Provisioning and resending share one function for
+  that choice, so they cannot drift. Both cases are audited identically,
+  `INVITE_SENT` under no organization; so resends, like invites, are not in
+  the admin's own audit view (accepted). The link goes to the login's own
+  address, never the customer record's. At most 3 per customer record per
+  hour, counted after the ownership check: counted on the bare id, seller B
+  could use up seller A's resends without ever seeing the customer.
+  - *Same leak, later:* phase 5's "inbjudan ej accepterad" marker and its
+    resend button must be decided **per customer record** ("has this person
+    logged in since this seller added them"), never from the login's
+    `passwordSetAt`, which would show B at once that an address it just
+    added was already active elsewhere.
+- The index under the credit note's composite key
+  (`creditsInvoiceId, organizationId`) is in this migration
+  (`20261209090000_invoice_seller_snapshot`), as round 6 asked.
+
+**Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
+scoped is left printing another tenant's details. The release still waits
+for phases 5 (frontend: settings page, resend button) and 6 (two-org demo,
+wipe guard). No deploy between phases.
 
 **Checklist for every future tenant table** (each one, every time):
 `organizationId` NOT NULL · composite foreign key to its tenant parent ·

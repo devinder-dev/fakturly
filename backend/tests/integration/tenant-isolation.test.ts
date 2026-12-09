@@ -144,6 +144,7 @@ type IdRoute = {
 const ID_ROUTES: IdRoute[] = [
   { method: 'GET', path: '/clients/{id}', names: 'client', id: () => customerOfA.id, customer: true },
   { method: 'PATCH', path: '/clients/{id}', names: 'client', id: () => customerOfA.id, payload: { name: 'Kapad AB' }, customer: false },
+  { method: 'POST', path: '/clients/{id}/resend-invite', names: 'client', id: () => customerOfA.id, customer: false },
   { method: 'GET', path: '/invoices/{id}', names: 'invoice', id: () => sentOfA, customer: true },
   { method: 'GET', path: '/invoices/{id}/pdf', names: 'invoice', id: () => sentOfA, customer: true },
   { method: 'POST', path: '/invoices/{id}/send', names: 'invoice', id: () => draftOfA, customer: false },
@@ -870,7 +871,9 @@ const COVERED_BY_NAMED_TESTS: Record<string, Listed> = {
   'GET /clients': { why: "lists contain only the caller's organization", customer: false },
   'POST /invoices': { why: "POST /invoices with A's client id", customer: false },
   'POST /clients': { why: "B adding A's customer looks exactly like adding a brand-new one", customer: false },
-  'GET /clients/me': { why: 'a customer who buys from both A and B — both records, nothing else', customer: true }
+  'GET /clients/me': { why: 'a customer who buys from both A and B — both records, nothing else', customer: true },
+  'GET /organization': { why: "no id: the organization in the caller's token (seller.test.ts)", customer: false },
+  'PATCH /organization': { why: "B's PATCH changes B only, an id in the body is ignored (seller.test.ts)", customer: false }
 }
 
 /**

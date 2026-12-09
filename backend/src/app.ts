@@ -14,6 +14,7 @@ import rateLimitPlugin from './plugins/rateLimit.ts'
 import redisPlugin from './plugins/redis.ts'
 import authRoutes from './routes/auth.routes.ts'
 import clientRoutes from './routes/clients.routes.ts'
+import organizationRoutes from './routes/organization.routes.ts'
 import invoiceRoutes from './routes/invoices.routes.ts'
 import dashboardRoutes from './routes/dashboard.routes.ts'
 import reportRoutes from './routes/reports.routes.ts'
@@ -149,6 +150,9 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   // Client provisioning (admin only).
   await app.register(clientRoutes)
+
+  // The admin's own company details — the seller on every invoice.
+  await app.register(organizationRoutes)
 
   // Invoices.
   await app.register(invoiceRoutes)

@@ -7,7 +7,7 @@
 import { Worker, type Job } from 'bullmq'
 import { prisma } from '../../lib/prisma.ts'
 import { totalDueOre } from '../../lib/money.ts'
-import { sendOverdueNoticeEmail, sendReminderEmail } from '../../services/email.service.ts'
+import { sendOverdueNoticeEmail, sendReminderEmail, sellerOf } from '../../services/email.service.ts'
 import { QueueName, QUEUE_PREFIX, bullConnection, type EmailJobData } from '../queues.ts'
 
 export async function processEmailJob(job: Job<EmailJobData>) {
@@ -27,7 +27,11 @@ export async function processEmailJob(job: Job<EmailJobData>) {
       reminderFeeOre: true,
       currency: true,
       dueDate: true,
-      client: { select: { name: true, email: true } }
+      sellerName: true,
+      client: { select: { name: true, email: true } },
+      // The invoice's own seller — the job is cross-tenant, so this is how a
+      // reminder for seller B's invoice is signed B and answered to B.
+      organization: { select: { name: true, email: true } }
     }
   })
 
@@ -49,6 +53,7 @@ export async function processEmailJob(job: Job<EmailJobData>) {
   const common = {
     to: invoice.client.email,
     clientName: invoice.client.name,
+    seller: sellerOf(invoice, invoice.organization),
     invoiceNumber: invoice.invoiceNumber,
     amountOre: totalDueOre(invoice),
     currency: invoice.currency,

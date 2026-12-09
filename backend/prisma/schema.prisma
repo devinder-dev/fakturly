@@ -189,6 +189,21 @@ model Invoice {
   sentAt    DateTime? // set once; after this the invoice is frozen
   paidAt    DateTime?
 
+  // The SELLER as it was when the invoice was issued (ADR 56, phase 4).
+  // Copied from the Organization by markSent / createCreditNote, never
+  // changed after. An issued invoice is a legal document: if the company
+  // later moves or renames itself, the invoice it sent last year must still
+  // print last year's address. NULL exactly while the invoice is a DRAFT — a
+  // CHECK in the migration makes an issued invoice without one impossible.
+  // A draft prints the organization's current details instead.
+  sellerName      String?
+  sellerOrgNumber String?
+  sellerVatNumber String? // NULL also when the seller is not VAT-registered
+  sellerAddress   String?
+  sellerEmail     String?
+  sellerBankgiro  String? // NULL also when the seller has no bankgiro
+  sellerFSkatt    Boolean?
+
   stripePaymentId String?
   idempotencyKey  String?       @unique // prevents double payment processing
   items           InvoiceItem[]
@@ -203,6 +218,9 @@ model Invoice {
   @@index([organizationId, createdAt]) // an admin's invoice list, newest first
   @@index([clientId, status]) // "this client's unpaid invoices"
   @@index([status, dueDate]) // the nightly overdue job — across organizations
+  // Under the composite credit-note key: deleting a draft checks that no
+  // credit note points at it, and without this the check scans the table.
+  @@index([creditsInvoiceId, organizationId])
 }
 
 // Per-year invoice numbering.

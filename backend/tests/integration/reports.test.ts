@@ -209,7 +209,12 @@ describe('GET /reports/sie', () => {
     const res = await asAdmin()('GET', '/reports/sie?year=2026')
 
     expect(res.statusCode).toBe(200)
-    expect(res.headers['content-disposition']).toContain('fakturly-2026.se')
+    // Named by whose books they are — the organisationsnummer's digits, never
+    // the company name, which would reach the header unescaped.
+    const { orgNumber } = await prisma.organization.findUniqueOrThrow({ where: { id: organizationId } })
+    expect(res.headers['content-disposition']).toBe(
+      `attachment; filename="${orgNumber.replace('-', '')}-2026.se"`
+    )
 
     const bytes = res.rawPayload
     // "Kundfordringar" is ASCII; "Påminnelseavgifter" is not — its å must

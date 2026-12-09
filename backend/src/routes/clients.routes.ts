@@ -76,4 +76,17 @@ export default async function clientRoutes(app: FastifyInstance) {
     { onRequest: [authenticate, authorize('ADMIN')] },
     clientsController.updateClient
   )
+
+  /**
+   * POST /clients/:id/resend-invite — admin only. "It went to spam."
+   *
+   * 202 whatever the customer's login is: a pending one gets a fresh invite,
+   * an activated one "log in as usual" again. A different answer would tell
+   * this seller whether the address is another seller's active customer.
+   */
+  app.post(
+    '/clients/:id/resend-invite',
+    { onRequest: [authenticate, authorize('ADMIN')] },
+    clientsController.resendInvite
+  )
 }

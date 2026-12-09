@@ -37,15 +37,21 @@ export type SellerDetails = {
   name: string
   address: string
   orgNumber: string
-  vatNumber: string
+  /** null: not VAT-registered; the line is left out. */
+  vatNumber: string | null
   email: string
-  bankgiro: string
+  /** null: no bankgiro; the payment block shows only the OCR and amount. */
+  bankgiro: string | null
+  /** Whether the seller holds F-skatt; the footer states it only if so. */
+  fSkatt: boolean
 }
 
 export type InvoiceDocumentProps = {
   invoice: InvoiceRecord
   client: ClientRecord
   seller: SellerDetails
+  /** Payment terms in days, from the printed invoice date to the due date. */
+  termsDays: number
   ocrReference: string
   /** Statutory reminder fee, stated as a term on the invoice. */
   reminderFeeOre: number
@@ -158,7 +164,10 @@ const styles = StyleSheet.create({
   }
 })
 
-const date = (value: Date) => value.toLocaleDateString('sv-SE')
+// Stockholm's calendar, not the server's: on Render the process runs in UTC,
+// and an invoice issued at 00:30 Swedish time would otherwise print the day
+// before.
+const date = (value: Date) => value.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })
 
 /** An amount without its currency, for table cells where the unit is implied. */
 const plain = (ore: number) => formatOre(ore, '').trim()
@@ -192,6 +201,7 @@ export function InvoiceDocument({
   invoice,
   client,
   seller,
+  termsDays,
   ocrReference,
   reminderFeeOre
 }: InvoiceDocumentProps) {
@@ -269,7 +279,7 @@ export function InvoiceDocument({
             <Text>{seller.address}</Text>
             <Text>{seller.email}</Text>
             <Text>Org.nr {seller.orgNumber}</Text>
-            <Text>Momsreg.nr {seller.vatNumber}</Text>
+            {seller.vatNumber !== null && <Text>Momsreg.nr {seller.vatNumber}</Text>}
           </View>
         </View>
 
@@ -338,10 +348,12 @@ export function InvoiceDocument({
         {/* ── Payment ────────────────────────────────────────── */}
         {showPayment && (
           <View style={styles.payment}>
-            <View style={styles.paymentBlock}>
-              <Text style={styles.paymentLabel}>Bankgiro</Text>
-              <Text style={styles.paymentValue}>{seller.bankgiro}</Text>
-            </View>
+            {seller.bankgiro !== null && (
+              <View style={styles.paymentBlock}>
+                <Text style={styles.paymentLabel}>Bankgiro</Text>
+                <Text style={styles.paymentValue}>{seller.bankgiro}</Text>
+              </View>
+            )}
             <View style={styles.paymentBlock}>
               <Text style={styles.paymentLabel}>OCR / referens</Text>
               <Text style={styles.paymentValue}>{ocrReference}</Text>
@@ -370,7 +382,7 @@ export function InvoiceDocument({
           </Text>
         ) : (
           <Text style={styles.terms}>
-            Betalningsvillkor 30 dagar. Efter förfallodatum debiteras dröjsmålsränta enligt
+            Betalningsvillkor {termsDays} dagar. Efter förfallodatum debiteras dröjsmålsränta enligt
             räntelagen (referensränta + 8 procentenheter) samt lagstadgad påminnelseavgift om{' '}
             {formatOre(reminderFeeOre, currency)}. Ange OCR-referensen vid betalning.
           </Text>
@@ -379,7 +391,8 @@ export function InvoiceDocument({
         {/* ── Footer ─────────────────────────────────────────── */}
         <View style={styles.footer} fixed>
           <Text>
-            {seller.name} · Org.nr {seller.orgNumber} · Godkänd för F-skatt
+            {seller.name} · Org.nr {seller.orgNumber}
+            {seller.fSkatt ? ' · Godkänd för F-skatt' : ''}
           </Text>
           <Text render={({ pageNumber, totalPages }) => `Sida ${pageNumber} av ${totalPages}`} />
         </View>

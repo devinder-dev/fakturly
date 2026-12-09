@@ -13,9 +13,10 @@ import {
 import { captureException } from '../lib/sentry.ts'
 import * as invoiceRepository from '../repositories/invoice.repository.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
+import * as organizationRepository from '../repositories/organization.repository.ts'
 import * as webhookEventRepository from '../repositories/webhookEvent.repository.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
-import { sendPaymentConfirmationEmail } from './email.service.ts'
+import { sendPaymentConfirmationEmail, sellerOf } from './email.service.ts'
 import { env } from '../lib/env.ts'
 import { totalDueOre } from '../lib/money.ts'
 import { NotFoundError, BusinessRuleError } from '../lib/errors.ts'
@@ -307,10 +308,12 @@ export async function handleStripeEvent(event: StripeEvent): Promise<WebhookOutc
   })
 
   const client = await clientRepository.findClientById(invoice.organizationId, paid.clientId)
-  if (client) {
+  const organization = await organizationRepository.findOrganizationById(invoice.organizationId)
+  if (client && organization) {
     await sendPaymentConfirmationEmail({
       to: client.email,
       clientName: client.name,
+      seller: sellerOf(paid, organization),
       invoiceNumber: paid.invoiceNumber,
       amountOre,
       currency: paid.currency,

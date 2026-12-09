@@ -41,6 +41,15 @@ const invoiceSelect = {
   sentAt: true,
   paidAt: true,
   createdAt: true,
+  // The seller as it was when the invoice was issued; null while a DRAFT.
+  // For the PDF only — toPublicInvoice does not return them.
+  sellerName: true,
+  sellerOrgNumber: true,
+  sellerVatNumber: true,
+  sellerAddress: true,
+  sellerEmail: true,
+  sellerBankgiro: true,
+  sellerFSkatt: true,
   // The ledger, oldest first. Returned with the invoice because it is the
   // invoice's explanation: every öre of the amount due traces to a row here.
   transactions: {
@@ -112,6 +121,13 @@ export type InvoiceRecord = {
   sentAt: Date | null
   paidAt: Date | null
   createdAt: Date
+  sellerName: string | null
+  sellerOrgNumber: string | null
+  sellerVatNumber: string | null
+  sellerAddress: string | null
+  sellerEmail: string | null
+  sellerBankgiro: string | null
+  sellerFSkatt: boolean | null
   transactions: LedgerRow[]
   items: InvoiceItemRecord[]
 }
@@ -197,14 +213,37 @@ export async function createInvoiceWithItems(
  * two ledger rows are written for one invoice. With it, the second update
  * matches no rows and returns null.
  */
+/**
+ * The organization's details as they are now, in the shape of Invoice's
+ * seller* columns. Read inside the issuing transaction, so the snapshot is
+ * what was committed when the invoice was issued.
+ */
+async function sellerSnapshot(tx: Prisma.TransactionClient, organizationId: string) {
+  const organization = await tx.organization.findUniqueOrThrow({
+    where: { id: organizationId },
+    select: { name: true, orgNumber: true, vatNumber: true, address: true, email: true, bankgiro: true, fSkatt: true }
+  })
+  return {
+    sellerName: organization.name,
+    sellerOrgNumber: organization.orgNumber,
+    sellerVatNumber: organization.vatNumber,
+    sellerAddress: organization.address,
+    sellerEmail: organization.email,
+    sellerBankgiro: organization.bankgiro,
+    sellerFSkatt: organization.fSkatt
+  }
+}
+
 export async function markSent(
   organizationId: string,
   id: string
 ): Promise<InvoiceRecord | null> {
   return prisma.$transaction(async (tx) => {
+    // The status and the seller in ONE statement: the database's CHECK
+    // allows no moment where the invoice is issued and has no seller.
     const updated = await tx.invoice.updateMany({
       where: { id, organizationId, status: 'DRAFT' },
-      data: { status: 'SENT', sentAt: new Date() }
+      data: { status: 'SENT', sentAt: new Date(), ...(await sellerSnapshot(tx, organizationId)) }
     })
 
     // Zero rows: someone else sent it first, or it is no longer a draft.
@@ -582,6 +621,9 @@ export async function createCreditNote(
         netTotalOre: data.netTotalOre,
         vatTotalOre: data.vatTotalOre,
         grossTotalOre: data.grossTotalOre,
+        // A new document, issued now: the seller as it is now — not as it
+        // was on the invoice it cancels.
+        ...(await sellerSnapshot(tx, organizationId)),
         items: { create: data.items }
       },
       select: invoiceSelect

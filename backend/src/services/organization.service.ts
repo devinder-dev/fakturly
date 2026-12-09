@@ -1,4 +1,5 @@
-// organization.service.ts — creating tenants.
+// organization.service.ts — creating tenants, and an admin's own company
+// details.
 //
 // There is no HTTP route that creates an organization. A new tenant is an
 // operator decision (a contract, a customer of Fakturly itself), so it comes
@@ -9,9 +10,12 @@
 import { Prisma } from '../generated/prisma/client.ts'
 import * as organizationRepository from '../repositories/organization.repository.ts'
 import type { OrganizationRecord } from '../repositories/organization.repository.ts'
-import type { CreateOrganizationInput } from '../validators/organization.validator.ts'
+import type { CreateOrganizationInput, UpdateOrganizationInput } from '../validators/organization.validator.ts'
+import { vatNumberMatches } from '../validators/organization.validator.ts'
+import type { Actor } from '../types/auth.ts'
+import type { RequestContext } from './auth.service.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
-import { ConflictError } from '../lib/errors.ts'
+import { ConflictError, NotFoundError, ValidationError } from '../lib/errors.ts'
 
 /**
  * Creates an organization from already-validated input.
@@ -49,4 +53,61 @@ export async function createOrganization(
   })
 
   return organization
+}
+
+// ─────────────────────────────────────────────────────────────
+// The admin's own organization
+// ─────────────────────────────────────────────────────────────
+//
+// No id anywhere: the organization is the one in the caller's token. A route
+// without an id cannot be pointed at someone else's company (no IDOR to get
+// wrong), and toActor() has already refused a customer, whose token carries
+// no organization at all.
+
+export async function getOwnOrganization(actor: Actor): Promise<OrganizationRecord> {
+  const organization = await organizationRepository.findOrganizationById(actor.organizationId)
+  if (!organization) throw new NotFoundError('Organisationen')
+  return organization
+}
+
+/**
+ * Edits the caller's own company details.
+ *
+ * Reaches drafts and invoices issued from now on. An issued invoice keeps
+ * the seller frozen on it when it was issued — the PDF of last month's
+ * invoice still shows last month's name and address, as the law requires.
+ */
+export async function updateOwnOrganization(
+  input: UpdateOrganizationInput,
+  actor: Actor,
+  context: RequestContext = {}
+): Promise<OrganizationRecord> {
+  const current = await getOwnOrganization(actor)
+
+  // Checked against the STORED organisationsnummer, which this request
+  // cannot change. Read-then-write is safe here for that reason: the number
+  // compared against is immutable.
+  if (typeof input.vatNumber === 'string' && !vatNumberMatches(input.vatNumber, current.orgNumber)) {
+    throw new ValidationError('Momsregistreringsnumret matchar inte organisationsnumret', [
+      // The same detail shape a Zod failure gets (plugins/errorHandler.ts),
+      // so the form shows it under the field like any other.
+      { field: 'vatNumber', message: 'Momsregistreringsnumret matchar inte organisationsnumret' }
+    ])
+  }
+
+  const updated = await organizationRepository.updateOrganization(actor.organizationId, input)
+
+  // Separate from the update, like every audit write: a failed audit must
+  // not undo a change the admin was told succeeded.
+  await record({
+    action: AuditAction.ORGANIZATION_UPDATED,
+    resource: AuditResource.ORGANIZATION,
+    userId: actor.userId,
+    organizationId: actor.organizationId,
+    resourceId: actor.organizationId,
+    ipAddress: context.ip,
+    userAgent: context.userAgent
+  })
+
+  return updated
 }

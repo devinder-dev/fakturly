@@ -21,6 +21,7 @@ import { loginSchema, setPasswordSchema, createClientSchema } from '../validator
 import { updateClientSchema, listQuerySchema } from '../validators/client.validator.ts'
 import { createInvoiceSchema, invoiceListQuerySchema } from '../validators/invoice.validator.ts'
 import { agingQuerySchema, vatQuerySchema, sieQuerySchema } from '../validators/report.validator.ts'
+import { updateOrganizationSchema } from '../validators/organization.validator.ts'
 import { env } from '../lib/env.ts'
 
 type JsonSchema = Record<string, unknown>
@@ -213,6 +214,26 @@ const json = (schema: JsonSchema, description = 'OK') => ({
 
 const invoiceResponse = json({ type: 'object', properties: { invoice: { $ref: '#/components/schemas/Invoice' } } })
 const clientResponse = json({ type: 'object', properties: { client: { $ref: '#/components/schemas/Client' } } })
+const organizationResponse = json({
+  type: 'object',
+  properties: {
+    organization: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        orgNumber: { type: 'string', example: '559123-4561' },
+        vatNumber: { type: ['string', 'null'], example: 'SE559123456101' },
+        address: { type: 'string' },
+        email: { type: 'string', description: 'Reply-To on every customer email' },
+        bankgiro: { type: ['string', 'null'] },
+        fSkatt: { type: 'boolean' },
+        paymentTermsDays: { type: 'integer' },
+        updatedAt: { type: 'string', format: 'date-time' }
+      }
+    }
+  }
+})
 
 const authed = [{ bearerAuth: [] }]
 const admin = { security: authed, responses: { 401: errorResponse('No or invalid token'), 403: errorResponse('Not an ADMIN') } }
@@ -276,6 +297,23 @@ export const paths: Record<string, Record<string, unknown>> = {
   '/clients/{id}': {
     get: { tags: ['Clients'], summary: 'One client', ...anyRole, parameters: [idParam], description: "A client may read only their own record. Anyone else's answers 404, not 403, so ids cannot be enumerated.", responses: { ...anyRole.responses, 200: clientResponse, 404: errorResponse('Not found, or not yours') } },
     patch: { tags: ['Clients'], summary: 'Update a client', ...admin, parameters: [idParam], requestBody: { required: true, content: { 'application/json': { schema: fromZod(updateClientSchema) } } }, responses: { ...admin.responses, 200: clientResponse, 404: errorResponse('Not found') } }
+  },
+  '/clients/{id}/resend-invite': {
+    post: {
+      tags: ['Clients'], summary: "Send a customer's invite again", ...admin, parameters: [idParam],
+      description: "One of the caller's own customers. If its login never set a password, a fresh set-password invite (the previous link stops working); if it did, the \"you are a customer of <seller>, log in as usual\" email again — no link, no password change. The answer is the same 202 either way, so it never reveals whether the address is an active customer of another seller. At most 3 per customer per hour.",
+      responses: { ...admin.responses, 202: json({ type: 'object', properties: { status: { type: 'string', enum: ['accepted'] } } }), 404: errorResponse('Not found, or another organization\'s customer'), 429: errorResponse('Resent too often; see Retry-After') }
+    }
+  },
+
+  '/organization': {
+    get: { tags: ['Organization'], summary: "The caller's own company details", ...admin, description: 'No id: the organization is the one in the caller\'s token.', responses: { ...admin.responses, 200: organizationResponse } },
+    patch: {
+      tags: ['Organization'], summary: "Edit the caller's own company details", ...admin,
+      description: 'Every field optional. `orgNumber` is refused (a different number is a different company). `vatNumber` must match the stored organisationsnummer; `null` removes it, as it does `bankgiro`. Line breaks and other control characters are refused. Changes reach drafts and invoices issued from now on — an issued invoice keeps the seller it was issued with. Audited as ORGANIZATION_UPDATED.',
+      requestBody: { required: true, content: { 'application/json': { schema: fromZod(updateOrganizationSchema) } } },
+      responses: { ...admin.responses, 200: organizationResponse, 400: errorResponse('Invalid field, orgNumber sent, or VAT number not matching') }
+    }
   },
 
   '/invoices': {
@@ -357,7 +395,7 @@ export function buildOpenApiDocument() {
     },
     servers: [{ url: '/' }],
     tags: [
-      { name: 'Health' }, { name: 'Auth' }, { name: 'Clients' }, { name: 'Invoices' },
+      { name: 'Health' }, { name: 'Auth' }, { name: 'Clients' }, { name: 'Organization' }, { name: 'Invoices' },
       { name: 'Payments' }, { name: 'Reports' }, { name: 'Audit' }, ...(env.DEMO_MODE ? [{ name: 'Demo' }] : [])
     ],
     paths,

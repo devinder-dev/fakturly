@@ -88,3 +88,39 @@ export async function findOrganizationByOrgNumber(
 ): Promise<OrganizationRecord | null> {
   return prisma.organization.findUnique({ where: { orgNumber }, select: organizationSelect })
 }
+
+export type UpdateOrganizationData = {
+  name?: string | undefined
+  vatNumber?: string | null | undefined
+  address?: string | undefined
+  email?: string | undefined
+  bankgiro?: string | null | undefined
+  fSkatt?: boolean | undefined
+  paymentTermsDays?: number | undefined
+}
+
+/**
+ * Changes an organization's own details. The id always comes from the
+ * caller's verified token, never from the request.
+ *
+ * Field by field, not `data: input`: the organisationsnummer is not in this
+ * type and can never be written here, whatever a caller sends.
+ */
+export async function updateOrganization(
+  id: string,
+  data: UpdateOrganizationData
+): Promise<OrganizationRecord> {
+  return prisma.organization.update({
+    where: { id },
+    data: {
+      ...(data.name !== undefined ? { name: data.name } : {}),
+      ...(data.vatNumber !== undefined ? { vatNumber: data.vatNumber } : {}),
+      ...(data.address !== undefined ? { address: data.address } : {}),
+      ...(data.email !== undefined ? { email: data.email } : {}),
+      ...(data.bankgiro !== undefined ? { bankgiro: data.bankgiro } : {}),
+      ...(data.fSkatt !== undefined ? { fSkatt: data.fSkatt } : {}),
+      ...(data.paymentTermsDays !== undefined ? { paymentTermsDays: data.paymentTermsDays } : {})
+    },
+    select: organizationSelect
+  })
+}

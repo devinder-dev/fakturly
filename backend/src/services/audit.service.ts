@@ -60,6 +60,9 @@ export const AuditAction = {
   REPORT_EXPORTED: 'REPORT_EXPORTED',
   /** No acting user — an operator ran `bun run org:create`. */
   ORGANIZATION_CREATED: 'ORGANIZATION_CREATED',
+  /** An admin changed their own company's details: the seller on every
+   *  draft and every invoice issued from now on. */
+  ORGANIZATION_UPDATED: 'ORGANIZATION_UPDATED',
   /** No acting user — an operator ran `bun run seed`. The only way an ADMIN
    *  comes into existence, so every one of them leaves this row. */
   ADMIN_CREATED: 'ADMIN_CREATED'

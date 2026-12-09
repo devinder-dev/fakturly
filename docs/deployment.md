@@ -114,10 +114,11 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries four migrations, applied on boot in order:
+The release carries five migrations, applied on boot in order:
 `20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
-`20261015092148_password_set_at` and
-`20261208140000_credit_note_same_organization`. **The previous release cannot
+`20261015092148_password_set_at`,
+`20261208140000_credit_note_same_organization` and
+`20261209090000_invoice_seller_snapshot`. **The previous release cannot
 write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
@@ -209,6 +210,32 @@ the organization.
   existing credit note already points inside its own organization, which is
   why the constraint could be added at all.
 
+**`20261209090000_invoice_seller_snapshot`** freezes the seller on every
+issued invoice (the PDF used to print `COMPANY_*`, the same and always
+current for every invoice).
+
+- **Check the organization row first if the deployment ever set
+  `COMPANY_*`.** The migration copies each issued invoice's seller from its
+  organization, and before multi-tenancy every invoice belonged to the one
+  placeholder organization, created from `env.ts`'s defaults. That is what
+  the PDFs printed unless `COMPANY_*` was set on the host. If it was, update
+  the placeholder row (`name`, `address`, `email`, `vatNumber`, `bankgiro`)
+  to those values **before** deploying, or the backfilled invoices will name
+  the placeholder company. `render.yaml` sets none of them; check the
+  service's environment in the Render dashboard all the same.
+- **After deploying, remove `COMPANY_*` from the host.** The code no longer
+  reads them; each organization edits its own details with
+  `PATCH /organization`.
+- **It adds a CHECK** that an issued invoice has a seller. The backfill
+  runs first, so it validates at once; at demo size, milliseconds.
+- **Rolling back:** a new migration dropping the CHECK
+  (`Invoice_seller_snapshot_when_issued`), the seven `seller*` columns and
+  the index `Invoice_creditsInvoiceId_organizationId_idx`. The previous
+  release never reads the columns, so it runs on the new schema as it is;
+  dropping them throws away the frozen sellers, which a later re-run of the
+  backfill would recreate from the *current* organization — i.e. wrongly,
+  for any organization renamed in between. Prefer leaving them.
+
 ## 3. Frontend — Vercel
 
 1. vercel.com → **Add New → Project** → import the repo.
@@ -266,7 +293,6 @@ file is the reference. The ones that matter for a deploy:
 | `DEMO_MODE` | no | `true` for the showcase, absent otherwise |
 | `CLIENT_IP_HEADER` | yes, on Render | `cf-connecting-ip`. Render's `X-Forwarded-For` begins with whatever the client sent; only Cloudflare's own header is trustworthy. Check `/health/whoami` on any other host |
 | `CROSS_SITE_COOKIES` | yes, when frontend and API are on different domains | Makes the refresh cookie `SameSite=None; Secure`. Without it every page reload logs the user out (ADR 47) |
-| `COMPANY_*` | no | seller details on the PDF; defaults are the fictional demo company |
 
 ## Running the image locally
 

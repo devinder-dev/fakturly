@@ -91,42 +91,60 @@ export const bankgiroSchema = z
   .pipe(z.string().regex(/^\d{7,8}$/, { message: 'Ogiltigt bankgironummer' }))
   .transform((digits) => `${digits.slice(0, -4)}-${digits.slice(-4)}`)
 
+// ── One rule per field, shared by create and update ─────────────
+// Two copies would drift: an address refused at creation but accepted by a
+// PATCH reaches every invoice PDF and email all the same.
+
+const nameField = z
+  .string(requiredText('Ange företagets namn', 'Ogiltigt namn'))
+  .trim()
+  .min(1, { message: 'Ange företagets namn' })
+  .max(200, { message: 'Namnet får vara högst 200 tecken' })
+  .refine(isSingleLine, { message: 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken' })
+
+// Required: a Swedish invoice must state the seller's address.
+const addressField = z
+  .string(requiredText('Ange företagets adress', 'Ogiltig adress'))
+  .trim()
+  .min(1, { message: 'Ange företagets adress' })
+  .max(300, { message: 'Adressen får vara högst 300 tecken' })
+  .refine(isSingleLine, { message: 'Adressen ska stå på en rad, utan radbrytningar eller andra kontrolltecken' })
+
+// Where customers' replies to invoice emails go. Type and length are
+// checked here, in Swedish, before the shared emailSchema (whose own type
+// and length messages are Zod's English defaults) ever sees it.
+const emailField = z
+  .string(requiredText('Ange e-postadress', 'Ogiltig e-postadress'))
+  .max(254, { message: 'E-postadressen får vara högst 254 tecken' })
+  .pipe(emailSchema)
+
+const fSkattField = z.boolean({ message: 'Ange F-skatt som ja eller nej' })
+
+// A sanity bound, not a legal rule — long terms are a business decision.
+const paymentTermsDaysField = z
+  .number({ message: 'Betalningsvillkoret anges i hela dagar' })
+  .int({ message: 'Betalningsvillkoret anges i hela dagar' })
+  .min(0, { message: 'Betalningsvillkoret måste vara 0–365 dagar' })
+  .max(365, { message: 'Betalningsvillkoret måste vara 0–365 dagar' })
+
+/** The VAT number embeds the organisationsnummer: SE + its ten digits + 01. */
+export function vatNumberMatches(vatNumber: string, orgNumber: string): boolean {
+  return vatNumber === `SE${orgNumber.replace('-', '')}01`
+}
+
 export const createOrganizationSchema = z
   .object(
     {
-      name: z
-        .string(requiredText('Ange företagets namn', 'Ogiltigt namn'))
-        .trim()
-        .min(1, { message: 'Ange företagets namn' })
-        .max(200, { message: 'Namnet får vara högst 200 tecken' })
-        .refine(isSingleLine, { message: 'Namnet får inte innehålla radbrytningar eller andra kontrolltecken' }),
+      name: nameField,
       orgNumber: orgNumberSchema,
       // Optional: a business below the VAT threshold has none.
       vatNumber: vatNumberSchema.optional(),
-      // Required: a Swedish invoice must state the seller's address.
-      address: z
-        .string(requiredText('Ange företagets adress', 'Ogiltig adress'))
-        .trim()
-        .min(1, { message: 'Ange företagets adress' })
-        .max(300, { message: 'Adressen får vara högst 300 tecken' })
-        .refine(isSingleLine, { message: 'Adressen ska stå på en rad, utan radbrytningar eller andra kontrolltecken' }),
-      // Where customers' replies to invoice emails go. Type and length are
-      // checked here, in Swedish, before the shared emailSchema (whose own
-      // type and length messages are Zod's English defaults) ever sees it.
-      email: z
-        .string(requiredText('Ange e-postadress', 'Ogiltig e-postadress'))
-        .max(254, { message: 'E-postadressen får vara högst 254 tecken' })
-        .pipe(emailSchema),
+      address: addressField,
+      email: emailField,
       // Optional: a business may take card payments only.
       bankgiro: bankgiroSchema.optional(),
-      fSkatt: z.boolean({ message: 'Ange F-skatt som ja eller nej' }).default(true),
-      // A sanity bound, not a legal rule — long terms are a business decision.
-      paymentTermsDays: z
-        .number({ message: 'Betalningsvillkoret anges i hela dagar' })
-        .int({ message: 'Betalningsvillkoret anges i hela dagar' })
-        .min(0, { message: 'Betalningsvillkoret måste vara 0–365 dagar' })
-        .max(365, { message: 'Betalningsvillkoret måste vara 0–365 dagar' })
-        .default(30)
+      fSkatt: fSkattField.default(true),
+      paymentTermsDays: paymentTermsDaysField.default(30)
     },
     { message: 'Ogiltiga företagsuppgifter' }
   )
@@ -137,9 +155,9 @@ export const createOrganizationSchema = z
     if (!org.vatNumber || !VAT_NUMBER_STORED.test(org.vatNumber)) return
     if (!ORG_NUMBER_STORED.test(org.orgNumber)) return
 
-    // The VAT number embeds the organisationsnummer. A mismatch means one of
-    // the two was mistyped, and both end up on every invoice.
-    if (org.vatNumber !== `SE${org.orgNumber.replace('-', '')}01`) {
+    // A mismatch means one of the two was mistyped, and both end up on
+    // every invoice.
+    if (!vatNumberMatches(org.vatNumber, org.orgNumber)) {
       ctx.addIssue({
         code: 'custom',
         path: ['vatNumber'],
@@ -147,5 +165,45 @@ export const createOrganizationSchema = z
       })
     }
   })
+
+/**
+ * PATCH /organization — the admin edits their OWN company's details.
+ *
+ * Every field optional; only those sent change. Two are special:
+ *
+ *   orgNumber — refused outright, not silently dropped. It is the legal
+ *     identity of the company and the key the operator created the tenant
+ *     under; a different number is a different company, i.e. a new tenant.
+ *     Dropping it quietly would answer 200 to a change that did not happen.
+ *   vatNumber, bankgiro — null removes them (no longer VAT-registered; card
+ *     payments only). Whether a VAT number matches the STORED
+ *     organisationsnummer is checked by the service, which has it.
+ *
+ * Changes reach drafts and future invoices only: an issued invoice keeps the
+ * seller frozen on it (Invoice.seller*), as the law requires.
+ */
+export const updateOrganizationSchema = z
+  .object(
+    {
+      name: nameField.optional(),
+      orgNumber: z
+        .unknown()
+        .refine((value) => value === undefined, { message: 'Organisationsnumret kan inte ändras' })
+        .optional(),
+      vatNumber: vatNumberSchema.nullable().optional(),
+      address: addressField.optional(),
+      email: emailField.optional(),
+      bankgiro: bankgiroSchema.nullable().optional(),
+      fSkatt: fSkattField.optional(),
+      paymentTermsDays: paymentTermsDaysField.optional()
+    },
+    { message: 'Ogiltiga företagsuppgifter' }
+  )
+  .transform(({ orgNumber: _refused, ...changes }) => changes)
+  .refine((changes) => Object.values(changes).some((value) => value !== undefined), {
+    message: 'Ange minst ett fält att ändra'
+  })
+
+export type UpdateOrganizationInput = z.infer<typeof updateOrganizationSchema>
 
 export type CreateOrganizationInput = z.infer<typeof createOrganizationSchema>
