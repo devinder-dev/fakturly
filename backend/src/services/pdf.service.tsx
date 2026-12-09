@@ -1,23 +1,33 @@
-// pdf.service.ts — renders an invoice to PDF bytes.
+// pdf.service.tsx — the printable invoice: rendered, archived, served.
 //
 // Sits in the service layer because it decides WHAT goes on the document:
-// which client, which seller details (frozen on an issued invoice, current
-// on a draft), which reference number and terms. The layout
-// itself is in pdf/InvoiceDocument.tsx and knows nothing about the database.
+// which buyer and seller (frozen on an issued invoice, current on a draft),
+// which reference number and terms. The layout itself is in
+// pdf/InvoiceDocument.tsx and knows nothing about the database.
 //
-// Nothing is stored. The PDF is produced on every request from the invoice
-// row, which is the record. A stored file would be a second copy that could
-// disagree with the first — and a sent invoice is frozen, so regenerating
-// it always yields the same document.
+// A DRAFT is rendered on every request: it is a preview and still changes.
+// An ISSUED invoice or credit note is rendered ONCE, when it is issued, and
+// the exact bytes are stored (IssuedDocument; ADR 56, round 7). Every later
+// download serves those bytes — the file the customer got, byte for byte,
+// whatever has changed since in the data, the template, the fonts or the
+// renderer. This replaces ADR 33's "regenerate on every request": the
+// snapshots freeze the DATA, but only stored bytes freeze the DOCUMENT.
+// Invoices issued before the archive existed are archived on their first
+// download, rendered from their snapshots.
 
+import { createHash } from 'node:crypto'
 import { renderToBuffer } from '@react-pdf/renderer'
-import { InvoiceDocument, type SellerDetails } from '../pdf/InvoiceDocument.tsx'
+import { InvoiceDocument, type BuyerDetails, type SellerDetails } from '../pdf/InvoiceDocument.tsx'
 import { ocrReference } from '../lib/ocr.ts'
 import { REMINDER_FEE_ORE } from '../lib/money.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
 import * as organizationRepository from '../repositories/organization.repository.ts'
+import * as issuedDocumentRepository from '../repositories/issuedDocument.repository.ts'
 import type { OrganizationRecord } from '../repositories/organization.repository.ts'
+import type { ClientRecord } from '../repositories/client.repository.ts'
+import type { StoredDocument } from '../repositories/issuedDocument.repository.ts'
 import { NotFoundError } from '../lib/errors.ts'
+import { captureException } from '../lib/sentry.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 
 /**
@@ -67,6 +77,25 @@ export function sellerFor(invoice: InvoiceRecord, organization: OrganizationReco
   }
 }
 
+/**
+ * Who the document is addressed to (ADR 56, round 7) — the seller's rule,
+ * for the buyer: the snapshot once issued, the customer as it is now on a
+ * draft. Throws rather than falling back, for the same reason: today's
+ * customer details on an old invoice would be a silent forgery.
+ */
+export function buyerFor(invoice: InvoiceRecord, client: ClientRecord | null): BuyerDetails {
+  if (invoice.status === 'DRAFT') {
+    if (!client) throw new NotFoundError('Kunden')
+    return { name: client.name, address: client.address, email: client.email }
+  }
+
+  const { buyerName: name, buyerAddress: address, buyerEmail: email } = invoice
+  if (name === null || email === null) {
+    throw new Error(`Issued invoice ${invoice.id} has no buyer snapshot`)
+  }
+  return { name, address, email }
+}
+
 /** A date as the calendar in Sweden shows it, whatever the server's zone. */
 const STOCKHOLM_DAY = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Europe/Stockholm',
@@ -95,7 +124,10 @@ export type RenderedPdf = {
 }
 
 /**
- * Renders an invoice the caller has ALREADY been allowed to see.
+ * Renders an invoice live, from the record as it is now.
+ *
+ * For a DRAFT's preview and for archiving. A download of an issued document
+ * goes through documentForDownload, which serves the stored bytes instead.
  *
  * Takes the loaded record rather than an id on purpose. Ownership is decided
  * by invoice.service.getInvoiceForCaller, and this function cannot be reached
@@ -103,12 +135,13 @@ export type RenderedPdf = {
  * client see this invoice" rule here to drift out of sync.
  */
 export async function renderInvoicePdf(invoice: InvoiceRecord): Promise<RenderedPdf> {
-  // The invoice was loaded through an ownership check already; its client is
-  // looked up within the same organization, never by id alone.
-  const client = await clientRepository.findClientById(invoice.organizationId, invoice.clientId)
-  if (!client) {
-    throw new NotFoundError('Kunden')
-  }
+  // Only a draft reads the customer record: an issued invoice names the
+  // buyer frozen on it. Looked up within the invoice's organization, never
+  // by id alone.
+  const client =
+    invoice.status === 'DRAFT'
+      ? await clientRepository.findClientById(invoice.organizationId, invoice.clientId)
+      : null
   // The invoice's OWN organization — never the caller's. A customer of two
   // sellers downloading seller B's invoice must get B on it.
   const organization = await organizationRepository.findOrganizationById(invoice.organizationId)
@@ -119,7 +152,7 @@ export async function renderInvoicePdf(invoice: InvoiceRecord): Promise<Rendered
   const bytes = await renderToBuffer(
     <InvoiceDocument
       invoice={invoice}
-      client={client}
+      client={buyerFor(invoice, client)}
       seller={sellerFor(invoice, organization)}
       termsDays={termsInDays(invoice.issueDate, invoice.dueDate)}
       ocrReference={ocrReference(invoice.invoiceNumber)}
@@ -127,8 +160,94 @@ export async function renderInvoicePdf(invoice: InvoiceRecord): Promise<Rendered
     />
   )
 
-  return {
-    bytes,
-    filename: `${invoice.type === 'CREDIT_NOTE' ? 'kreditfaktura' : 'faktura'}-${invoice.invoiceNumber}.pdf`
+  return { bytes, filename: filenameOf(invoice) }
+}
+
+const filenameOf = (invoice: InvoiceRecord) =>
+  `${invoice.type === 'CREDIT_NOTE' ? 'kreditfaktura' : 'faktura'}-${invoice.invoiceNumber}.pdf`
+
+const sha256Hex = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
+
+/**
+ * The document as it was when issued.
+ *
+ * What happens AFTER issue — a payment, interest, a reminder fee, being
+ * credited — is not part of the document the customer received; the portal
+ * and the ledger show it. So the archived file never carries "BETALD", the
+ * fees or "KREDITERAD GENOM", and a document archived on its first download
+ * a year late is the same document as one archived the day it went out.
+ * Both kinds are 'SENT' the moment they are issued.
+ */
+function asIssued(invoice: InvoiceRecord): InvoiceRecord {
+  return { ...invoice, status: 'SENT', paidAt: null, lateFeeOre: 0, reminderFeeOre: 0, creditNotes: [] }
+}
+
+/** The stored bytes, if they are still the bytes that were stored. */
+function verified(invoice: InvoiceRecord, stored: StoredDocument): StoredDocument {
+  // The database computed the same hash on insert (a CHECK), and refuses
+  // any UPDATE. This is the floor under both: a row changed by hand, with
+  // the trigger dropped, is a 500 and an alert — never a quietly different
+  // document served as the original.
+  if (sha256Hex(stored.pdf) !== stored.sha256) {
+    throw new Error(`The archived document of invoice ${invoice.id} does not match its hash`)
   }
+  return stored
+}
+
+/**
+ * The archived document of an issued invoice or credit note: the stored
+ * one, or — the first time — rendered as issued, stored, and read back.
+ *
+ * Safe to race: two first downloads both render, the database keeps the
+ * first insert (ON CONFLICT DO NOTHING), and both return what was KEPT.
+ * A document, once stored, is never replaced.
+ */
+export async function archiveIssuedDocument(invoice: InvoiceRecord): Promise<StoredDocument> {
+  if (invoice.status === 'DRAFT') {
+    // A draft is not a document yet; archiving one would freeze a preview.
+    throw new Error(`Draft ${invoice.id} cannot be archived`)
+  }
+
+  const existing = await issuedDocumentRepository.findIssuedDocument(invoice.organizationId, invoice.id)
+  if (existing) return verified(invoice, existing)
+
+  const { bytes } = await renderInvoicePdf(asIssued(invoice))
+  await issuedDocumentRepository.insertIssuedDocumentOnce(invoice.organizationId, invoice.id, {
+    sha256: sha256Hex(bytes),
+    pdf: new Uint8Array(bytes)
+  })
+
+  const stored = await issuedDocumentRepository.findIssuedDocument(invoice.organizationId, invoice.id)
+  if (!stored) throw new Error(`The archived document of invoice ${invoice.id} was not stored`)
+  return verified(invoice, stored)
+}
+
+/**
+ * At issue: archive the document now. Never throws — by the time this runs
+ * the invoice IS issued (committed, numbered, audited), and a failed render
+ * or insert must not turn that into an error. The document is then archived
+ * on its first download instead, from the same frozen data; logged and sent
+ * to Sentry so the gap is seen.
+ */
+export async function archiveAtIssue(invoice: InvoiceRecord): Promise<void> {
+  try {
+    await archiveIssuedDocument(invoice)
+  } catch (error) {
+    console.error('[pdf] archiving at issue failed; it is archived on first download instead', {
+      invoiceId: invoice.id,
+      error
+    })
+    captureException(error, { invoiceId: invoice.id })
+  }
+}
+
+/**
+ * What a download serves: the stored bytes of an issued invoice or credit
+ * note, a live render of a draft. Admin and customer alike — the caller's
+ * right to see the invoice was decided before this is reached.
+ */
+export async function documentForDownload(invoice: InvoiceRecord): Promise<RenderedPdf> {
+  if (invoice.status === 'DRAFT') return renderInvoicePdf(invoice)
+  const stored = await archiveIssuedDocument(invoice)
+  return { bytes: Buffer.from(stored.pdf), filename: filenameOf(invoice) }
 }

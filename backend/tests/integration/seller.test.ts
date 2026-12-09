@@ -143,7 +143,12 @@ describe('an issued invoice carries its seller', () => {
     // Bypassing markSent, as a future careless code path would.
     // (Wrapped: a PrismaPromise is lazy, and expect().rejects wants a real one.)
     await expect(
-      (async () => prisma.invoice.update({ where: { id: draft }, data: { status: 'SENT', sentAt: new Date() } }))()
+      (async () =>
+        prisma.invoice.update({
+          where: { id: draft },
+          // A buyer, so the seller's CHECK is the one that refuses.
+          data: { status: 'SENT', sentAt: new Date(), buyerName: 'Köpare AB', buyerEmail: 'kop@example.se' }
+        }))()
     ).rejects.toThrow('Invoice_seller_snapshot_when_issued')
     expect((await prisma.invoice.findUniqueOrThrow({ where: { id: draft } })).status).toBe('DRAFT')
   })

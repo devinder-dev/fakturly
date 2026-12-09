@@ -296,10 +296,13 @@ export async function resetDemoData(now: Date = new Date()): Promise<DemoSummary
 
     if (scenario.outcome.kind === 'credited') {
       const creditedAt = new Date(issuedAt.getTime() + scenario.outcome.daysAfterIssue * DAY_MS)
-      const result = await invoiceService.issueCreditNote(invoice.id, actor)
+      // Dated in the past by the service itself, so the archived document
+      // shows the same date as the row (it is stored at issue, and never
+      // re-rendered afterwards).
+      const result = await invoiceService.issueCreditNote(invoice.id, actor, {}, creditedAt)
       await prisma.invoice.update({
         where: { id: result.creditNote.id },
-        data: { issueDate: creditedAt, sentAt: creditedAt, dueDate: creditedAt, createdAt: creditedAt }
+        data: { createdAt: creditedAt }
       })
       await prisma.transaction.updateMany({
         where: { invoiceId: invoice.id, type: 'CREDIT_NOTE_ISSUED' },
@@ -394,6 +397,11 @@ export async function resetDemoData(now: Date = new Date()): Promise<DemoSummary
  */
 async function wipeEverything(): Promise<void> {
   await prisma.$transaction([
+    // First: an archived document points at its invoice, and the foreign
+    // key refuses to drop an invoice that still has one. The ONLY delete of
+    // IssuedDocument in src/ — the demo's whole database goes every night;
+    // a test keeps every other path from ever removing an archived document.
+    prisma.issuedDocument.deleteMany(),
     prisma.transaction.deleteMany(),
     prisma.invoiceItem.deleteMany(),
     prisma.emailLog.deleteMany(),

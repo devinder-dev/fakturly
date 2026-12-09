@@ -114,13 +114,14 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries seven migrations, applied on boot in order:
+The release carries eight migrations, applied on boot in order:
 `20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
 `20261015092148_password_set_at`,
 `20261208140000_credit_note_same_organization`,
 `20261209090000_invoice_seller_snapshot`,
-`20261209120000_seller_safeguards` and
-`20261210090000_issued_invoice_never_draft_again`. **The previous release cannot
+`20261209120000_seller_safeguards`,
+`20261210090000_issued_invoice_never_draft_again` and
+`20261210100000_issued_documents`. **The previous release cannot
 write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
@@ -266,6 +267,38 @@ size. Harmless to older code, which never moves an invoice back to `DRAFT`
 or rewrites its seller — a code-only rollback leaves it in place. Removing
 it would be `DROP TRIGGER "invoice_issued_frozen" ON "Invoice"; DROP FUNCTION
 "invoice_issued_frozen"();` in a new migration.
+
+**`20261210100000_issued_documents`** freezes the buyer on every issued
+invoice and adds the archive of issued PDFs (ADR 56, round 7).
+
+- **The buyer backfill** copies name, address and email from each issued
+  invoice's customer as it is at deploy time — the best record there is of
+  whom the invoice went to. Then a CHECK
+  (`Invoice_buyer_snapshot_when_issued`) requires a buyer once issued; the
+  backfill runs first, so it validates at once (milliseconds at demo size).
+  The freeze trigger is replaced in place to cover the three columns.
+- **`IssuedDocument`** is a new, empty table: RLS on, a composite foreign
+  key to `Invoice`, an UPDATE-refusing trigger. Nothing is rendered during
+  the migration; invoices issued before it are archived on their first
+  download.
+- **Storage:** about 4.5 kB per issued document, in the database. On
+  Supabase's free tier (500 MB, shared with everything else) that is room
+  for tens of thousands.
+- **A code-only rollback** needs a new migration first that drops
+  `Invoice_buyer_snapshot_when_issued` — the same reason as the seller's
+  CHECK above: older code issues invoices without writing `buyer*`, and
+  the CHECK would turn every send into a 500. Drop the seller CHECK in the
+  same migration if rolling back past `20261209090000`. Everything else
+  stays: the `buyer*` columns, the trigger (it only refuses changes to
+  ISSUED rows, which older code never makes) and `IssuedDocument`, which
+  older code never reads. Older code renders every download live again,
+  including the status stamps; documents stored meanwhile stay in the
+  table.
+- **Rolling forward after such a rollback:** invoices issued by the older
+  code have no buyer and no stored document. A new migration backfills
+  their buyer from their customer and re-adds the CHECK, in that order;
+  their documents are archived on first download, as for any invoice from
+  before the archive.
 
 ## 3. Frontend — Vercel
 

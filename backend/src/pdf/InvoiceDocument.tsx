@@ -31,7 +31,17 @@
 import { Document, Page, Text, View, StyleSheet } from '@react-pdf/renderer'
 import { formatOre, totalDueOre } from '../lib/money.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
-import type { ClientRecord } from '../repositories/client.repository.ts'
+
+/**
+ * The buyer as the document names it: frozen on an issued invoice, the
+ * customer as it is now on a draft (pdf.service's buyerFor picks).
+ */
+export type BuyerDetails = {
+  name: string
+  /** null: no address on file; the line is left out. */
+  address: string | null
+  email: string
+}
 
 export type SellerDetails = {
   name: string
@@ -48,7 +58,7 @@ export type SellerDetails = {
 
 export type InvoiceDocumentProps = {
   invoice: InvoiceRecord
-  client: ClientRecord
+  client: BuyerDetails
   seller: SellerDetails
   /** Payment terms in days, from the printed invoice date to the due date. */
   termsDays: number

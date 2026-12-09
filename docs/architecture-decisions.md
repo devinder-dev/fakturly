@@ -644,6 +644,10 @@ of the truth, and two copies drift.
 
 ## 38. PDFs are rendered on request, never stored
 
+> **Superseded for issued documents by ADR 56, round 7 (2026-12-09):** an
+> issued invoice or credit note is rendered once, at issue, and the stored
+> bytes are served. Drafts are still rendered on every request.
+
 **Decision:** `GET /invoices/:id/pdf` renders the document from the invoice
 row every time, with `@react-pdf/renderer`, behind the same ownership check as
 the JSON endpoint.
@@ -1554,8 +1558,9 @@ cross-tenant test suite with a coverage guard (later).
   seller impossible; a future code path that forgot the copy fails loudly.
   - *Why a copy and not "print the organization":* an issued invoice is a
     legal document. Printing the current details would rewrite last year's
-    invoices the day the company moves — and they are regenerated on every
-    download (ADR 33), so nothing else would preserve them.
+    invoices the day the company moves — and they were regenerated on every
+    download (ADR 38), so nothing else would preserve them. (Round 7 then
+    archived the documents themselves, below.)
   - *Why columns, not a table:* exactly one seller per invoice, read with
     the invoice; a separate table would be a join with no second row.
   - *A credit note gets the seller as it is when IT is issued,* not the
@@ -1720,6 +1725,75 @@ cross-tenant test suite with a coverage guard (later).
   company is shared by every visitor and its PDFs are public: one visitor's
   real bankgiro on them would take the next visitor's money. Phase 5 shows
   the settings page read-only in demo mode.
+
+**Round 7 — an issued invoice never changes (owner's decision; migration
+`20261210100000_issued_documents`):**
+
+- **The buyer is frozen too.** `buyerName`, `buyerAddress`, `buyerEmail` on
+  `Invoice`, copied from the customer by `markSent` (in the same UPDATE as
+  the status and the seller) and by `createCreditNote` (the buyer as it is
+  when the credit note is issued). Backfilled for every issued invoice from
+  its customer, joined on the composite key; a CHECK
+  (`Invoice_buyer_snapshot_when_issued`) requires name and email once
+  issued; the freeze trigger covers the three columns. A customer has no
+  organisationsnummer or VAT number in the model yet; when one is added
+  (EU/Peppol, wave 4) it joins the snapshot. `buyerFor` mirrors `sellerFor`:
+  snapshot once issued, the current customer on a draft, a throw — never a
+  fallback — for an issued invoice without one.
+- **The document is archived.** A new table, `IssuedDocument`
+  (organizationId, invoiceId, sha256, pdf `bytea`, createdAt), holds the
+  exact PDF of every issued invoice and credit note. It is rendered once,
+  when the document is issued — after the issuing transaction commits;
+  rendering inside it would hold the invoice row's lock for the length of a
+  render — and every download serves the stored bytes, to admin and
+  customer alike. Drafts render live, as before; ownership and draft rules
+  are unchanged (the archive is reached only after `getInvoiceForCaller`).
+  - *Why bytes and not only snapshots:* the snapshots freeze the data, but
+    the file is also the template, the fonts, the renderer's version and
+    the layout code. A fix to the template a year from now must not change
+    what a customer already holds — and an auditor comparing the
+    customer's copy with ours must find the same file. ADR 38's "render on
+    request" stays for drafts.
+  - *What the archived file shows:* the document **as issued**. Payment,
+    interest, a reminder fee and a later credit note are not part of what
+    the customer received, so the archive is rendered from the invoice with
+    those left out: no "BETALD", no fees, no "KREDITERAD GENOM". This is a
+    visible change — before, a download of a paid invoice said BETALD. The
+    portal and the invoice's JSON show the state; the PDF is the original.
+  - *Tenant table, by the checklist:* `organizationId` NOT NULL; composite
+    FK `(invoiceId, organizationId)` → `Invoice(id, organizationId)`, ON
+    DELETE/UPDATE RESTRICT (an invoice with a stored document cannot be
+    deleted — only drafts are deleted, and they have none); unique
+    `(invoiceId, organizationId)`, one document per invoice; index
+    `(organizationId, createdAt)`; RLS on; deleted first in
+    `wipeEverything` and the tests' cleanup; rows in the isolation suite
+    (scoped read, composite-key refusal).
+  - *Append-only, three ways:* the repository has a read and an insert and
+    nothing else, and a test greps `src/` for any update or delete of the
+    table (Prisma or SQL) — the demo's nightly wipe is the one allowed
+    line; a trigger refuses every UPDATE; a CHECK makes the stored hash the
+    database's own `sha256(pdf)`. On every read the hash is computed again:
+    a mismatch is a 500 and an alert, never a different file served as the
+    original.
+  - *Race-safe:* the insert is ON CONFLICT DO NOTHING and everyone reads
+    back the kept row, so two first downloads at once store one document
+    and serve it to both.
+  - *When archiving at issue fails* (render, database): the send or credit
+    note still succeeds — it is committed, numbered and audited — and the
+    failure is logged and sent to Sentry. The document is then archived on
+    its first download, from the same frozen data.
+  - *Invoices issued before this migration* have no stored document. They
+    are archived on their first download, rendered from their snapshots
+    (seller since `20261209090000`, buyer backfilled here) as issued — the
+    best reconstruction there is; from then on that file is the document.
+  - *The demo seed* dates its credit notes in the past through
+    `issueCreditNote`'s `issuedAt` (a parameter no route passes), instead
+    of re-dating the row after issue, so the archived file and the row
+    carry the same date.
+  - *Size:* about 4.5 kB a document (measured: 4.4 kB on average over the
+    test data). A hundred thousand documents are under 500 MB — no object
+    storage needed at this scale; a move to it later is a copy plus a
+    column, not a redesign.
 
 **Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
 scoped is left printing another tenant's details. The release still waits

@@ -1,0 +1,435 @@
+// issued-documents.test.ts — an issued invoice never changes (ADR 56, round 7).
+//
+// Two halves of one promise. The BUYER is frozen on the invoice when it is
+// issued, as the seller already was. And the DOCUMENT is frozen: the PDF is
+// rendered once, at issue, stored, and every later download — admin or
+// customer — gets those exact bytes, whatever changes afterwards.
+//
+// PDF text is compressed, so "what the document says" is read from the
+// uncompressed metadata: the subject line names the buyer.
+
+import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { readdir, readFile } from 'node:fs/promises'
+import { join, relative } from 'node:path'
+import type { FastifyInstance } from 'fastify'
+import {
+  buildTestApp,
+  createTestUser,
+  createTestOrganization,
+  withUserId,
+  loginAs,
+  authed,
+  clearRateLimits,
+  cleanupUsers,
+  cleanupOrganizations,
+  uniqueSuffix,
+  testPasswordHash,
+  pdfText,
+  prisma
+} from '../helpers.ts'
+import { VatRate } from '../../src/lib/money.ts'
+import * as invoiceRepository from '../../src/repositories/invoice.repository.ts'
+import * as clientRepository from '../../src/repositories/client.repository.ts'
+import * as issuedDocumentRepository from '../../src/repositories/issuedDocument.repository.ts'
+import { buyerFor } from '../../src/services/pdf.service.tsx'
+
+let app: FastifyInstance
+let organizationId: string
+const suffix = uniqueSuffix()
+const ADMIN_EMAIL = `arkiv-admin-${suffix}@fakturly.se`
+const CUSTOMER_EMAIL = `arkiv-kund-${suffix}@kund.se`
+const ORIGINAL_NAME = `Original Kund AB ${suffix}`
+const ORIGINAL_ADDRESS = 'Gamla gatan 1, 111 22 Stockholm'
+
+let adminToken: string
+let customerToken: string
+let customer: { id: string; userId: string }
+const userIds: string[] = []
+
+const asAdmin = () => authed(app, adminToken)
+const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
+const stored = (invoiceId: string) => prisma.issuedDocument.findMany({ where: { invoiceId } })
+const download = async (token: string, invoiceId: string) => {
+  const res = await authed(app, token)('GET', `/invoices/${invoiceId}/pdf`)
+  expect(res.statusCode).toBe(200)
+  return res.rawPayload
+}
+
+async function draft(): Promise<string> {
+  const res = await asAdmin()('POST', '/invoices', {
+    clientId: customer.id,
+    dueDate: '2027-01-31T00:00:00.000Z',
+    items: [{ description: 'Arbete', quantity: 2, unitPriceOre: 50_000, vatRate: VatRate.STANDARD }]
+  })
+  expect(res.statusCode).toBe(201)
+  return res.json().invoice.id
+}
+
+async function sent(): Promise<string> {
+  const id = await draft()
+  expect((await asAdmin()('POST', `/invoices/${id}/send`)).statusCode).toBe(200)
+  return id
+}
+
+beforeAll(async () => {
+  app = await buildTestApp()
+  organizationId = (await createTestOrganization()).id
+  userIds.push((await createTestUser(organizationId, ADMIN_EMAIL, 'ADMIN')).id)
+  adminToken = (await loginAs(app, ADMIN_EMAIL, '198.51.100.150')).accessToken
+
+  customer = await withUserId((await asAdmin()('POST', '/clients', {
+    email: CUSTOMER_EMAIL,
+    name: ORIGINAL_NAME,
+    address: ORIGINAL_ADDRESS
+  })).json().client)
+  userIds.push(customer.userId)
+  await prisma.user.update({ where: { id: customer.userId }, data: { password: await testPasswordHash() } })
+  customerToken = (await loginAs(app, CUSTOMER_EMAIL, '198.51.100.151')).accessToken
+})
+
+afterAll(async () => {
+  await cleanupUsers(userIds)
+  await cleanupOrganizations([organizationId])
+  await clearRateLimits()
+})
+
+// ─────────────────────────────────────────────────────────────
+// The buyer
+// ─────────────────────────────────────────────────────────────
+
+describe('an issued invoice keeps the buyer it was issued to', () => {
+  let issued: string
+  let stillDraft: string
+
+  beforeAll(async () => {
+    issued = await sent()
+    stillDraft = await draft()
+    // The customer moves and renames itself AFTER the invoice went out.
+    await clientRepository.updateClient(organizationId, customer.id, {
+      name: `Nytt Namn AB ${suffix}`,
+      address: 'Nya gatan 9, 222 33 Lund'
+    })
+  })
+
+  afterAll(async () => {
+    await clientRepository.updateClient(organizationId, customer.id, { name: ORIGINAL_NAME, address: ORIGINAL_ADDRESS })
+  })
+
+  test('sending copies name, address and email in the same statement as the status', async () => {
+    const row = await prisma.invoice.findUniqueOrThrow({ where: { id: issued } })
+    expect(row.status).toBe('SENT')
+    expect(row.buyerName).toBe(ORIGINAL_NAME)
+    expect(row.buyerAddress).toBe(ORIGINAL_ADDRESS)
+    expect(row.buyerEmail).toBe(CUSTOMER_EMAIL)
+  })
+
+  test('buyerFor: the issued invoice names the snapshot; the draft the customer as it is now', async () => {
+    const issuedRecord = await invoiceRepository.findInvoiceById(organizationId, issued)
+    const draftRecord = await invoiceRepository.findInvoiceById(organizationId, stillDraft)
+    const now = await clientRepository.findClientById(organizationId, customer.id)
+
+    expect(buyerFor(issuedRecord!, now).name).toBe(ORIGINAL_NAME)
+    expect(buyerFor(issuedRecord!, now).address).toBe(ORIGINAL_ADDRESS)
+    expect(buyerFor(draftRecord!, now).name).toBe(`Nytt Namn AB ${suffix}`)
+  })
+
+  test('…and an issued invoice without a snapshot throws rather than print today\'s customer', async () => {
+    const issuedRecord = await invoiceRepository.findInvoiceById(organizationId, issued)
+    expect(() => buyerFor({ ...issuedRecord!, buyerName: null }, null)).toThrow('no buyer snapshot')
+  })
+
+  test('a credit note gets the buyer as it is when IT is issued — a new document of its own date', async () => {
+    const original = await sent() // issued under the new name
+    const res = await asAdmin()('POST', `/invoices/${original}/credit-note`)
+    expect(res.statusCode).toBe(201)
+    const note = await prisma.invoice.findUniqueOrThrow({ where: { id: res.json().creditNote.id } })
+    expect(note.buyerName).toBe(`Nytt Namn AB ${suffix}`)
+    expect(note.buyerAddress).toBe('Nya gatan 9, 222 33 Lund')
+  })
+
+  test('🗄️ the database refuses a change to the buyer of an issued invoice', async () => {
+    await expect(
+      (async () => prisma.invoice.update({ where: { id: issued }, data: { buyerName: 'Förfalskad AB' } }))()
+    ).rejects.toThrow('cannot change')
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: issued } })).buyerName).toBe(ORIGINAL_NAME)
+  })
+
+  test('🗄️ …and an issued invoice without a buyer', async () => {
+    const seller = await prisma.invoice.findUniqueOrThrow({
+      where: { id: issued },
+      select: {
+        sellerName: true, sellerOrgNumber: true, sellerVatNumber: true, sellerAddress: true,
+        sellerEmail: true, sellerBankgiro: true, sellerFSkatt: true
+      }
+    })
+    // Bypassing markSent with a seller but no buyer, as a careless path would.
+    await expect(
+      (async () => prisma.invoice.update({ where: { id: stillDraft }, data: { status: 'SENT', sentAt: new Date(), ...seller } }))()
+    ).rejects.toThrow('Invoice_buyer_snapshot_when_issued')
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: stillDraft } })).status).toBe('DRAFT')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// The document
+// ─────────────────────────────────────────────────────────────
+
+describe('📄 an issued document is stored once and served as stored', () => {
+  test('sending stores exactly one document, under the invoice\'s organization, its hash of its bytes', async () => {
+    const id = await sent()
+    const rows = await stored(id)
+
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.organizationId).toBe(organizationId)
+    expect(rows[0]!.sha256).toBe(sha256(rows[0]!.pdf))
+    expect(Buffer.from(rows[0]!.pdf).subarray(0, 5).toString()).toBe('%PDF-')
+  })
+
+  test('🔑 admin and customer download the stored bytes — byte for byte, and the same bytes', async () => {
+    const id = await sent()
+    const [row] = await stored(id)
+
+    const forAdmin = await download(adminToken, id)
+    const forCustomer = await download(customerToken, id)
+
+    expect(sha256(forAdmin)).toBe(row!.sha256)
+    expect(forCustomer.equals(forAdmin)).toBe(true)
+  })
+
+  test('🔑 nothing that happens afterwards changes it: rename, move, new company address, payment, fees', async () => {
+    const id = await sent()
+    const before = await download(adminToken, id)
+
+    await clientRepository.updateClient(organizationId, customer.id, { name: `Omdöpt AB ${suffix}`, address: 'Annanstans 3' })
+    const patched = await asAdmin()('PATCH', '/organization', { address: 'Flyttgatan 5, 411 01 Göteborg' })
+    expect(patched.statusCode).toBe(200)
+    await prisma.invoice.update({ where: { id }, data: { reminderFeeOre: 6_000, lateFeeOre: 1_234 } })
+    expect(await invoiceRepository.markPaid(organizationId, id, { stripePaymentId: `pi_arkiv_${suffix}`, amountOre: 1 })).not.toBeNull()
+
+    const after = await download(adminToken, id)
+    const forCustomer = await download(customerToken, id)
+    expect(after.equals(before)).toBe(true)
+    expect(forCustomer.equals(before)).toBe(true)
+    expect(await stored(id)).toHaveLength(1)
+
+    await clientRepository.updateClient(organizationId, customer.id, { name: ORIGINAL_NAME, address: ORIGINAL_ADDRESS })
+  })
+
+  test('🔑 the stored document names the buyer and seller as issued — not as they are now', async () => {
+    const id = await sent()
+    const issuedAs = await prisma.invoice.findUniqueOrThrow({ where: { id }, select: { sellerAddress: true } })
+    await clientRepository.updateClient(organizationId, customer.id, { name: `Senare AB ${suffix}`, address: 'Senare vägen 2' })
+    await asAdmin()('PATCH', '/organization', { address: 'Ännu en gata 7, 113 30 Stockholm' })
+
+    const text = pdfText(await download(customerToken, id))
+    expect(text).toContain(ORIGINAL_NAME)
+    expect(text).toContain(ORIGINAL_ADDRESS)
+    expect(text).toContain(issuedAs.sellerAddress!)
+    expect(text).not.toContain(`Senare AB ${suffix}`)
+    expect(text).not.toContain('Ännu en gata 7')
+
+    await clientRepository.updateClient(organizationId, customer.id, { name: ORIGINAL_NAME, address: ORIGINAL_ADDRESS })
+  })
+
+  test('📄 archived late, it is still the document as issued: no BETALD, no fees, no KREDITERAD', async () => {
+    // Issued before the archive, then paid with fees, then downloaded.
+    const paid = await sent()
+    await prisma.issuedDocument.deleteMany({ where: { invoiceId: paid } })
+    await prisma.invoice.update({ where: { id: paid }, data: { reminderFeeOre: 6_000, lateFeeOre: 1_234 } })
+    await invoiceRepository.markPaid(organizationId, paid, { stripePaymentId: `pi_sent_${suffix}`, amountOre: 1 })
+
+    const paidText = pdfText(await download(adminToken, paid))
+    expect(paidText).toContain('FAKTURA')
+    expect(paidText).toContain('Att betala')
+    expect(paidText).not.toContain('BETALD')
+    expect(paidText).not.toContain('Påminnelseavgift') // the fee ROW; the terms say "påminnelseavgift"
+    expect(paidText).not.toContain('Dröjsmålsränta')
+
+    // Issued, credited, and only then downloaded for the first time.
+    const credited = await sent()
+    await prisma.issuedDocument.deleteMany({ where: { invoiceId: credited } })
+    const note = (await asAdmin()('POST', `/invoices/${credited}/credit-note`)).json().creditNote
+    const creditedText = pdfText(await download(adminToken, credited))
+    expect(creditedText).toContain('Att betala')
+    expect(creditedText).not.toContain('KREDITERAD')
+
+    // The credit note's own document names what it credits.
+    const original = await prisma.invoice.findUniqueOrThrow({ where: { id: credited }, select: { invoiceNumber: true } })
+    // (Two text runs in the template: the words, then the number.)
+    expect(pdfText(await download(adminToken, note.id))).toMatch(
+      new RegExp(`KREDITERAR FAKTURA\\s*\\|\\s*${original.invoiceNumber}`)
+    )
+  })
+
+  test('a draft is never stored, and its preview is live', async () => {
+    const id = await draft()
+    const first = await download(adminToken, id)
+    expect(first.toString('latin1')).toContain(`till ${ORIGINAL_NAME}`)
+
+    // ASCII on purpose: a non-ASCII metadata string is stored hex-encoded.
+    await clientRepository.updateClient(organizationId, customer.id, { name: `Preview AB ${suffix}` })
+    const second = await download(adminToken, id)
+    expect(second.toString('latin1')).toContain(`till Preview AB ${suffix}`)
+    expect(second.toString('latin1')).not.toContain(`till ${ORIGINAL_NAME}`)
+    expect(await stored(id)).toHaveLength(0)
+
+    await clientRepository.updateClient(organizationId, customer.id, { name: ORIGINAL_NAME })
+  })
+
+  test('crediting stores the credit note\'s own document and leaves the original\'s untouched', async () => {
+    const original = await sent()
+    const [before] = await stored(original)
+
+    const res = await asAdmin()('POST', `/invoices/${original}/credit-note`)
+    expect(res.statusCode).toBe(201)
+    const noteId: string = res.json().creditNote.id
+
+    const [after] = await stored(original)
+    expect(after!.id).toBe(before!.id)
+    expect(after!.sha256).toBe(before!.sha256)
+    const [note] = await stored(noteId)
+    expect(note).toBeDefined()
+
+    const served = await authed(app, adminToken)('GET', `/invoices/${noteId}/pdf`)
+    expect(served.headers['content-disposition']).toMatch(/filename="kreditfaktura-/)
+    expect(sha256(served.rawPayload)).toBe(note!.sha256)
+  })
+
+  test('🕰️ an invoice issued before the archive existed is archived on its first download, then served from it', async () => {
+    const id = await sent()
+    // As if issued before this release: no document stored. (Only a test
+    // may delete one; src/ cannot — see the last describe.)
+    await prisma.issuedDocument.deleteMany({ where: { invoiceId: id } })
+
+    const first = await download(customerToken, id)
+    const rows = await stored(id)
+    expect(rows).toHaveLength(1)
+    expect(sha256(first)).toBe(rows[0]!.sha256)
+
+    const again = await download(adminToken, id)
+    expect(again.equals(first)).toBe(true)
+  })
+
+  test('🏁 five first downloads at once: one document stored, all five get it', async () => {
+    const id = await sent()
+    await prisma.issuedDocument.deleteMany({ where: { invoiceId: id } })
+
+    const all = await Promise.all(Array.from({ length: 5 }, () => download(adminToken, id)))
+    const rows = await stored(id)
+
+    expect(rows).toHaveLength(1)
+    for (const bytes of all) expect(sha256(bytes)).toBe(rows[0]!.sha256)
+  })
+
+  test('a failed archive at issue does not fail the send; the first download archives it', async () => {
+    const insert = spyOn(issuedDocumentRepository, 'insertIssuedDocumentOnce').mockRejectedValueOnce(new Error('disk full'))
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const id = await draft()
+      const res = await asAdmin()('POST', `/invoices/${id}/send`)
+
+      expect(res.statusCode).toBe(200)
+      expect(await stored(id)).toHaveLength(0)
+      expect(logged.mock.calls.some((call) => String(call[0]).includes('archiving at issue failed'))).toBe(true)
+
+      await download(adminToken, id)
+      expect(await stored(id)).toHaveLength(1)
+    } finally {
+      insert.mockRestore()
+      logged.mockRestore()
+    }
+  })
+
+  test('🛡️ stored bytes that no longer match their hash are a 500, never served', async () => {
+    const id = await sent()
+    const [row] = await stored(id)
+    const tampered = new Uint8Array(row!.pdf)
+    tampered[tampered.length - 1] ^= 0xff
+    const find = spyOn(issuedDocumentRepository, 'findIssuedDocument').mockResolvedValue({ sha256: row!.sha256, pdf: tampered })
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await asAdmin()('GET', `/invoices/${id}/pdf`)
+      expect(res.statusCode).toBe(500)
+      expect(res.headers['content-type']).not.toBe('application/pdf')
+    } finally {
+      find.mockRestore()
+      logged.mockRestore()
+    }
+  })
+})
+
+describe('🗄️ the archive is append-only in the database', () => {
+  let id: string
+  beforeAll(async () => {
+    id = await sent()
+  })
+
+  test('UPDATE is refused by a trigger — the bytes, the hash, anything', async () => {
+    await expect(
+      (async () => prisma.issuedDocument.updateMany({ where: { invoiceId: id }, data: { sha256: '0'.repeat(64) } }))()
+    ).rejects.toThrow('cannot change')
+  })
+
+  test('a row whose hash is not the hash of its bytes cannot be inserted', async () => {
+    // An issued invoice with no document yet, so only the CHECK can refuse.
+    const other = await sent()
+    await prisma.issuedDocument.deleteMany({ where: { invoiceId: other } })
+    await expect(
+      (async () =>
+        prisma.issuedDocument.create({
+          data: { organizationId, invoiceId: other, sha256: '0'.repeat(64), pdf: new Uint8Array([1, 2, 3]) }
+        }))()
+    ).rejects.toThrow('IssuedDocument_sha256_of_pdf')
+    expect(await stored(other)).toHaveLength(0)
+  })
+
+  test('an invoice with a stored document cannot be deleted', async () => {
+    await expect((async () => prisma.invoice.delete({ where: { id } }))()).rejects.toThrow()
+    expect(await prisma.invoice.findUnique({ where: { id } })).not.toBeNull()
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// The code
+// ─────────────────────────────────────────────────────────────
+
+describe('📜 src/ has no update and no delete of IssuedDocument', () => {
+  // A grep, on purpose: the rule is "no such line exists", and a grep is
+  // the test that fails the day someone writes one. Prisma's API and raw
+  // SQL alike. The one allowed line is the demo's nightly wipe.
+  const FORBIDDEN = [
+    /issuedDocument\s*\.\s*(update|updateMany|upsert|delete|deleteMany)\b/,
+    /UPDATE\s+"?IssuedDocument"?/i,
+    /DELETE\s+FROM\s+"?IssuedDocument"?/i,
+    /TRUNCATE[^;]*"?IssuedDocument"?/i
+  ]
+  const ALLOWED = [{ file: 'src/demo/seed.ts', line: 'prisma.issuedDocument.deleteMany(),' }]
+
+  async function sourceFiles(dir: string): Promise<string[]> {
+    const entries = await readdir(dir, { withFileTypes: true })
+    const files = await Promise.all(
+      entries.map((entry) => {
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) return entry.name === 'generated' ? [] : sourceFiles(path)
+        return /\.(ts|tsx)$/.test(entry.name) ? [path] : []
+      })
+    )
+    return files.flat()
+  }
+
+  test('only the nightly demo wipe empties it', async () => {
+    const root = join(import.meta.dir, '../..')
+    const hits: Array<{ file: string; line: string }> = []
+    for (const path of await sourceFiles(join(root, 'src'))) {
+      const lines = (await readFile(path, 'utf8')).split('\n')
+      for (const line of lines) {
+        if (line.trim().startsWith('//') || line.trim().startsWith('*')) continue
+        if (FORBIDDEN.some((pattern) => pattern.test(line))) {
+          hits.push({ file: relative(root, path), line: line.trim() })
+        }
+      }
+    }
+    expect(hits).toEqual(ALLOWED)
+  })
+})

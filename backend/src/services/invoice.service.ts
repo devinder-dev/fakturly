@@ -13,6 +13,7 @@ import { sendInvoiceEmail, sellerOf } from './email.service.ts'
 import { getEmailQueue } from '../jobs/queues.ts'
 import { NotFoundError, BusinessRuleError, RateLimitError } from '../lib/errors.ts'
 import { spendCustomerEmail } from './sendLimits.service.ts'
+import { archiveAtIssue } from './pdf.service.tsx'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 import type { CreateInvoiceInput, InvoiceListQuery } from '../validators/invoice.validator.ts'
 import type { Actor, AuthenticatedUser } from '../types/auth.ts'
@@ -271,6 +272,11 @@ export async function sendInvoice(
     userAgent: context.userAgent
   })
 
+  // The document, rendered once and stored: every download from now on is
+  // this file (ADR 56, round 7). Awaited, so it is in place before anyone
+  // is told; it never throws — a failure is archived on first download.
+  await archiveAtIssue(updated)
+
   // The customer is told. After the status change and outside its
   // transaction: the invoice IS sent whether or not the mail server is up,
   // and the email service records the attempt either way.
@@ -320,7 +326,12 @@ export async function sendInvoice(
 export async function issueCreditNote(
   originalId: string,
   actor: Actor,
-  context: RequestContext = {}
+  context: RequestContext = {},
+  // When the credit note is dated. Now, always, for every route: no request
+  // can pass it. The demo seed alone dates its history in the past — HERE,
+  // so the document archived below carries that date, rather than being
+  // re-dated after it was stored.
+  issuedAt: Date = new Date()
 ): Promise<{ creditNote: InvoiceRecord; original: InvoiceRecord }> {
   const original = await invoiceRepository.findInvoiceById(actor.organizationId, originalId)
   if (!original) {
@@ -372,7 +383,7 @@ export async function issueCreditNote(
     creditNoteNumber,
     clientId: original.clientId,
     currency: original.currency,
-    issuedAt: new Date(),
+    issuedAt,
     netTotalOre: totals.netTotalOre,
     vatTotalOre: totals.vatTotalOre,
     grossTotalOre: totals.grossTotalOre,
@@ -392,6 +403,11 @@ export async function issueCreditNote(
     ipAddress: context.ip,
     userAgent: context.userAgent
   })
+
+  // The credit note is a document of its own: archived as issued, like an
+  // invoice at send. The cancelled original keeps the document IT was
+  // issued as — "KREDITERAD" is the ledger's news, not a new original.
+  await archiveAtIssue(result.creditNote)
 
   return result
 }

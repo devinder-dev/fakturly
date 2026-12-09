@@ -149,9 +149,12 @@ export async function getInvoice(request: FastifyRequest, reply: FastifyReply) {
  * and the user chooses whether to save it. The filename is still supplied so
  * that "save" produces faktura-2026-0007.pdf rather than "pdf".
  *
- * `no-store`: a sent invoice never changes, but a DRAFT does, and an
- * overdue one gains interest daily. Better one render per request than a
- * cached PDF showing yesterday's amount.
+ * An issued invoice or credit note is served from the archive — the exact
+ * bytes stored when it was issued; a DRAFT is rendered live (pdf.service's
+ * documentForDownload).
+ *
+ * `no-store`: a DRAFT changes, and the response is the caller's own
+ * document — no shared cache should keep a copy.
  */
 export async function getInvoicePdf(request: FastifyRequest, reply: FastifyReply) {
   const { id } = idParamSchema.parse(request.params)
@@ -160,7 +163,7 @@ export async function getInvoicePdf(request: FastifyRequest, reply: FastifyReply
   // The ownership check. Everything below happens on a record this caller
   // was allowed to load.
   const invoice = await invoiceService.getInvoiceForCaller(id, caller)
-  const pdf = await pdfService.renderInvoicePdf(invoice)
+  const pdf = await pdfService.documentForDownload(invoice)
 
   return reply
     .code(200)

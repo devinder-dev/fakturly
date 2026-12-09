@@ -50,6 +50,7 @@ model Organization {
   transactions   Transaction[]
   auditLogs      AuditLog[]
   invoiceNumbers InvoiceNumberSeries[]
+  issuedDocuments IssuedDocument[]
   createdAt      DateTime              @default(now())
   updatedAt      DateTime              @updatedAt
 }
@@ -204,8 +205,22 @@ model Invoice {
   sellerBankgiro  String? // NULL also when the seller has no bankgiro
   sellerFSkatt    Boolean?
 
+  // The BUYER as it was when the invoice was issued (ADR 56, round 7) —
+  // the same pattern as the seller, for the same reason: a customer that
+  // moves or renames itself must not rewrite the invoices it was sent.
+  // Copied from the Client by markSent / createCreditNote; NULL exactly
+  // while a DRAFT (a CHECK in the migration). Name, address and email are
+  // what the PDF prints; a Client has no organisationsnummer or VAT number
+  // yet — when one is added (EU/Peppol, wave 4), it joins the snapshot.
+  buyerName    String?
+  buyerAddress String? // NULL also when the customer has no address on file
+  buyerEmail   String?
+
   stripePaymentId String?
   idempotencyKey  String?       @unique // prevents double payment processing
+  // The exact PDF as issued (round 7). One per issued invoice or credit
+  // note; none for a draft.
+  issuedDocument  IssuedDocument?
   items           InvoiceItem[]
   transactions    Transaction[]
   emailLogs       EmailLog[]
@@ -551,4 +566,41 @@ model RefreshToken {
   @@index([userId])
   @@index([familyId])
   @@index([expiresAt]) // för städjobbet som rensar utgångna tokens
+}
+
+/// The exact PDF of an issued invoice or credit note, stored once, when it
+/// was issued (ADR 56, round 7: "an issued invoice never changes").
+///
+/// APPEND-ONLY. The code has no update and no delete for it (a test greps
+/// src/ to keep it so; only the demo's nightly wipe empties it), and a
+/// trigger refuses any UPDATE. Every download of an issued document serves
+/// these bytes — the same file the customer got, byte for byte, whatever
+/// has changed in the code, the template, the fonts or the data since.
+/// sha256 is of the bytes, checked on every read: a row altered under us
+/// is a 500 and an alert, never a quietly different document.
+///
+/// Tenant table: organizationId NOT NULL, composite key to its invoice in
+/// the SAME organization, index leading with organizationId, RLS on.
+model IssuedDocument {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onUpdate: Restrict)
+
+  // Restrict both ways: an invoice with an archived document cannot be
+  // deleted (only drafts are, and they have none), and the pair it points
+  // at can never be rewritten underneath it.
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+
+  /// Hex SHA-256 of pdf.
+  sha256    String
+  pdf       Bytes
+  createdAt DateTime @default(now())
+
+  // One document per invoice. The pair, because Prisma's one-to-one wants
+  // a unique key on exactly the relation's fields; an invoice id is
+  // globally unique and the composite key fixes its organization, so this
+  // is the same rule as "invoiceId is unique".
+  @@unique([invoiceId, organizationId])
+  @@index([organizationId, createdAt])
 }

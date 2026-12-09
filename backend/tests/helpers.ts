@@ -10,6 +10,7 @@
 // generates its own unique identifiers and cleans up after itself.
 
 import { randomInt } from 'node:crypto'
+import { inflateSync } from 'node:zlib'
 import { buildApp } from '../src/app.ts'
 import { prisma } from '../src/lib/prisma.ts'
 import { redis } from '../src/lib/redis.ts'
@@ -34,6 +35,35 @@ export async function testPasswordHash(): Promise<string> {
  * this, a re-run after a failed cleanup hits a unique constraint and the
  * failure looks like a bug in the code rather than leftover state.
  */
+/**
+ * The text a PDF shows, in drawing order, joined by " | ".
+ *
+ * Enough of a PDF reader for our own documents: react-pdf compresses each
+ * page's content stream (FlateDecode) and draws text as hex-encoded
+ * WinAnsi strings, `<...> Tj` or `[<...> kern <...>] TJ`. Inflate, pull the
+ * hex out, decode. Lets a test assert what the customer READS — "BETALD",
+ * a name, a date — instead of only the uncompressed metadata.
+ */
+export function pdfText(bytes: Uint8Array): string {
+  const raw = Buffer.from(bytes).toString('latin1')
+  const shown: string[] = []
+  for (const stream of raw.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+    let content: string
+    try {
+      content = inflateSync(Buffer.from(stream[1]!, 'latin1')).toString('latin1')
+    } catch {
+      continue // not a compressed stream (a font, an image): no text in it
+    }
+    for (const op of content.matchAll(/\[([^\]]*)\]\s*TJ|<([0-9a-fA-F]+)>\s*Tj/g)) {
+      const body = op[1] ?? `<${op[2]}>`
+      shown.push(
+        [...body.matchAll(/<([0-9a-fA-F]+)>/g)].map((hex) => Buffer.from(hex[1]!, 'hex').toString('latin1')).join('')
+      )
+    }
+  }
+  return shown.join(' | ')
+}
+
 export function uniqueSuffix(): string {
   return `${Date.now()}-${Math.floor(Math.random() * 100_000)}`
 }
@@ -311,6 +341,8 @@ export async function cleanupUsers(userIds: string[]): Promise<void> {
     const invoiceIds = invoices.map((i) => i.id)
 
     if (invoiceIds.length > 0) {
+      // Archived PDFs first: their foreign key refuses to let the invoice go.
+      await prisma.issuedDocument.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
       await prisma.transaction.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
       await prisma.emailLog.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
       await prisma.invoiceItem.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
@@ -356,6 +388,9 @@ export async function cleanupOrganizations(organizationIds: string[]): Promise<v
   await prisma.invoiceNumberSeries.deleteMany({
     where: { organizationId: { in: organizationIds } }
   })
+  // Normally gone with their invoices above; this catches one whose invoice
+  // outlived its customer's cleanup, so the organization can go.
+  await prisma.issuedDocument.deleteMany({ where: { organizationId: { in: organizationIds } } })
   await prisma.organization.deleteMany({ where: { id: { in: organizationIds } } })
 }
 

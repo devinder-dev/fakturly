@@ -50,6 +50,10 @@ const invoiceSelect = {
   sellerEmail: true,
   sellerBankgiro: true,
   sellerFSkatt: true,
+  // The buyer as it was when issued; null while a DRAFT. For the PDF.
+  buyerName: true,
+  buyerAddress: true,
+  buyerEmail: true,
   // The ledger, oldest first. Returned with the invoice because it is the
   // invoice's explanation: every öre of the amount due traces to a row here.
   transactions: {
@@ -128,6 +132,9 @@ export type InvoiceRecord = {
   sellerEmail: string | null
   sellerBankgiro: string | null
   sellerFSkatt: boolean | null
+  buyerName: string | null
+  buyerAddress: string | null
+  buyerEmail: string | null
   transactions: LedgerRow[]
   items: InvoiceItemRecord[]
 }
@@ -234,16 +241,43 @@ async function sellerSnapshot(tx: Prisma.TransactionClient, organizationId: stri
   }
 }
 
+/**
+ * The customer's details as they are now, in the shape of Invoice's buyer*
+ * columns — read inside the issuing transaction, within the organization.
+ * Null when the customer is not this organization's (the caller then
+ * matches nothing and returns null, like any other refused write).
+ */
+async function buyerSnapshot(tx: Prisma.TransactionClient, organizationId: string, clientId: string) {
+  const client = await tx.client.findUnique({
+    where: { id_organizationId: { id: clientId, organizationId } },
+    select: { name: true, address: true, email: true }
+  })
+  if (!client) return null
+  return { buyerName: client.name, buyerAddress: client.address, buyerEmail: client.email }
+}
+
 export async function markSent(
   organizationId: string,
   id: string
 ): Promise<InvoiceRecord | null> {
   return prisma.$transaction(async (tx) => {
-    // The status and the seller in ONE statement: the database's CHECK
-    // allows no moment where the invoice is issued and has no seller.
+    // Whose invoice is it? Scoped like every read here: another
+    // organization's id finds nothing, and nothing below runs.
+    const draft = await tx.invoice.findFirst({
+      where: { id, organizationId, status: 'DRAFT' },
+      select: { clientId: true }
+    })
+    if (!draft) return null
+    const buyer = await buyerSnapshot(tx, organizationId, draft.clientId)
+    if (!buyer) return null
+
+    // The status, the seller and the buyer in ONE statement: the database's
+    // CHECKs allow no moment where the invoice is issued and lacks either.
+    // The status guard stays in the WHERE — two sends at once still match
+    // one row between them.
     const updated = await tx.invoice.updateMany({
       where: { id, organizationId, status: 'DRAFT' },
-      data: { status: 'SENT', sentAt: new Date(), ...(await sellerSnapshot(tx, organizationId)) }
+      data: { status: 'SENT', sentAt: new Date(), ...(await sellerSnapshot(tx, organizationId)), ...buyer }
     })
 
     // Zero rows: someone else sent it first, or it is no longer a draft.
@@ -621,9 +655,10 @@ export async function createCreditNote(
         netTotalOre: data.netTotalOre,
         vatTotalOre: data.vatTotalOre,
         grossTotalOre: data.grossTotalOre,
-        // A new document, issued now: the seller as it is now — not as it
-        // was on the invoice it cancels.
+        // A new document, issued now: the seller and the buyer as they are
+        // now — not as they were on the invoice it cancels.
         ...(await sellerSnapshot(tx, organizationId)),
+        ...(await buyerOrThrow(tx, organizationId, data.clientId)),
         items: { create: data.items }
       },
       select: invoiceSelect
@@ -673,6 +708,13 @@ export async function createCreditNote(
 
     return { creditNote, original: updatedOriginal }
   })
+}
+
+/** For createCreditNote: the original's customer is this organization's. */
+async function buyerOrThrow(tx: Prisma.TransactionClient, organizationId: string, clientId: string) {
+  const buyer = await buyerSnapshot(tx, organizationId, clientId)
+  if (!buyer) throw new Error(`Credit note for a customer outside organization ${organizationId}`)
+  return buyer
 }
 
 // ─────────────────────────────────────────────────────────────

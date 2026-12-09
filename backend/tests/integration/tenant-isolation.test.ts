@@ -29,6 +29,7 @@ import { peekLastNumber } from '../../src/repositories/invoiceNumber.repository.
 import { setChosenPassword } from '../../src/repositories/user.repository.ts'
 import * as invoiceRepository from '../../src/repositories/invoice.repository.ts'
 import * as clientRepository from '../../src/repositories/client.repository.ts'
+import * as issuedDocumentRepository from '../../src/repositories/issuedDocument.repository.ts'
 import { VatRate, stockholmYear } from '../../src/lib/money.ts'
 
 const suffix = uniqueSuffix()
@@ -316,6 +317,34 @@ describe('🗄️ the database refuses a credit note that credits another organi
 
     expect(outcome).toBeInstanceOf(RolledBack)
     expect((await prisma.invoice.findUniqueOrThrow({ where: { id: draftOfB } })).creditsInvoiceId).toBeNull()
+  })
+})
+
+describe('🗄️ the archive of issued documents is scoped like every tenant table', () => {
+  // ADR 56's checklist for a tenant table, applied to IssuedDocument (round
+  // 7): the scoped read misses across organizations, and the composite key
+  // refuses a document filed under an organization that is not its
+  // invoice's own — whoever builds the row.
+  test('B\'s organization does not find A\'s stored document; A\'s does', async () => {
+    expect(await issuedDocumentRepository.findIssuedDocument(orgA, sentOfA)).not.toBeNull()
+    expect(await issuedDocumentRepository.findIssuedDocument(orgB, sentOfA)).toBeNull()
+  })
+
+  test('filing a document for A\'s invoice under B is a foreign-key violation', async () => {
+    const bytes = new Uint8Array([37, 80, 68, 70])
+    const sha256 = new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    // A fresh issued invoice of A with its stored document removed (a test
+    // may; src/ cannot), so only the foreign key can refuse — with the
+    // document in place, the unique key would refuse first.
+    const fresh = await createInvoice(tokenA, customerOfA.id, true)
+    await prisma.issuedDocument.deleteMany({ where: { invoiceId: fresh } })
+
+    const error: unknown = await issuedDocumentRepository
+      .insertIssuedDocumentOnce(orgB, fresh, { sha256, pdf: bytes })
+      .then(() => null, (e: unknown) => e)
+
+    expect(error).toMatchObject({ code: 'P2003' })
+    expect(await prisma.issuedDocument.count({ where: { invoiceId: fresh } })).toBe(0)
   })
 })
 

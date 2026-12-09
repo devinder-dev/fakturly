@@ -9,7 +9,7 @@
 
 import { describe, test, expect, beforeAll } from 'bun:test'
 import { resetDemoData, DEMO_ACCOUNTS } from '../../src/demo/seed.ts'
-import { prisma } from '../helpers.ts'
+import { prisma, pdfText } from '../helpers.ts'
 import { buildTestApp } from '../helpers.ts'
 
 const allowed = process.env.ALLOW_DB_WIPE === '1'
@@ -129,6 +129,26 @@ describe.skipIf(!allowed)('resetDemoData', () => {
     for (const invoice of credited) {
       expect(invoice.transactions.reduce((sum, row) => sum + row.amountOre, 0)).toBe(0)
       expect(invoice.creditNotes[0]?.type).toBe('CREDIT_NOTE')
+    }
+  })
+
+  test('📄 every issued document is archived, every draft is not, and each credit note is dated in the past', async () => {
+    const invoices = await prisma.invoice.findMany({
+      select: { id: true, status: true, type: true, issueDate: true, createdAt: true, issuedDocument: { select: { pdf: true } } }
+    })
+    for (const invoice of invoices) {
+      expect(invoice.issuedDocument !== null).toBe(invoice.status !== 'DRAFT')
+    }
+    // Dated by the service at issue — the archived file carries the same
+    // date as the row, because nothing re-dates it afterwards.
+    const notes = invoices.filter((invoice) => invoice.type === 'CREDIT_NOTE')
+    expect(notes.length).toBeGreaterThan(0)
+    const stockholmDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' })
+    for (const note of notes) {
+      expect(note.issueDate.getTime()).toBe(note.createdAt.getTime())
+      expect(note.issueDate.getTime()).toBeLessThan(Date.now() - 60_000)
+      // …and the stored document says that date, not the day the seed ran.
+      expect(pdfText(note.issuedDocument!.pdf)).toContain(`Fakturadatum | ${stockholmDay.format(note.issueDate)}`)
     }
   })
 
