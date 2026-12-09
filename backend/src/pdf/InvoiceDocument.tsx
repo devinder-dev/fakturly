@@ -65,6 +65,13 @@ export type InvoiceDocumentProps = {
   ocrReference: string
   /** Statutory reminder fee, stated as a term on the invoice. */
   reminderFeeOre: number
+  /**
+   * The public demo: every visitor shares one company and can download its
+   * PDFs, and a line description or customer address is free text — so a
+   * visitor could write "pay to bankgiro …" for the next one to find. The
+   * banner says, on the document itself, that it is not a real invoice.
+   */
+  demo?: boolean
 }
 
 const styles = StyleSheet.create({
@@ -213,7 +220,8 @@ export function InvoiceDocument({
   seller,
   termsDays,
   ocrReference,
-  reminderFeeOre
+  reminderFeeOre,
+  demo = false
 }: InvoiceDocumentProps) {
   const currency = invoice.currency
   const due = totalDueOre(invoice)
@@ -236,6 +244,11 @@ export function InvoiceDocument({
           <View>
             <Text style={styles.title}>{kind.toUpperCase()}</Text>
             <Text style={{ color: '#64748b', marginTop: 2 }}>{seller.name}</Text>
+            {demo && (
+              <Text style={{ ...styles.status, color: '#b91c1c' }}>
+                DEMO – INTE EN RIKTIG FAKTURA. BETALA INTE.
+              </Text>
+            )}
             {isPaid && invoice.paidAt && (
               <Text style={styles.status}>BETALD {date(invoice.paidAt)}</Text>
             )}

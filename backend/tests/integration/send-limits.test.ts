@@ -6,7 +6,14 @@
 
 import { describe, test, expect, afterAll } from 'bun:test'
 import { redis, uniqueSuffix } from '../helpers.ts'
-import { spend, spendChangeNotice, CHANGE_NOTICES_PER_DAY } from '../../src/services/sendLimits.service.ts'
+import {
+  spend,
+  spendChangeNotice,
+  spendInvoiceEmail,
+  secondsUntilTomorrow,
+  CHANGE_NOTICES_PER_DAY,
+  INVOICE_EMAILS_PER_CUSTOMER_PER_DAY
+} from '../../src/services/sendLimits.service.ts'
 import { RateLimitError } from '../../src/lib/errors.ts'
 
 const suffix = uniqueSuffix()
@@ -17,6 +24,8 @@ afterAll(async () => {
   if (keys.length > 0) await redis.del(...keys)
   const notices = await redis.keys(`fakturly:org:change-notices:org_limits_${suffix}:*`)
   if (notices.length > 0) await redis.del(...notices)
+  const invoices = await redis.keys(`fakturly:org:invoice-emails:org_limits_${suffix}*`)
+  if (invoices.length > 0) await redis.del(...invoices)
 })
 
 describe('spend', () => {
@@ -63,5 +72,31 @@ describe('spendChangeNotice', () => {
     const answers: boolean[] = []
     for (let i = 0; i < CHANGE_NOTICES_PER_DAY + 2; i++) answers.push(await spendChangeNotice(organizationId))
     expect(answers).toEqual([...Array(CHANGE_NOTICES_PER_DAY).fill(true), false, false])
+  })
+})
+
+describe('daily budgets', () => {
+  test('reset at UTC midnight — Retry-After is the time until then, not the key\'s two-day TTL', () => {
+    expect(secondsUntilTomorrow(new Date('2026-12-09T23:59:30.000Z'))).toBe(30)
+    expect(secondsUntilTomorrow(new Date('2026-12-09T00:00:00.000Z'))).toBe(86_400)
+    expect(secondsUntilTomorrow(new Date('2026-12-31T12:00:00.500Z'))).toBe(43_200)
+  })
+
+  test('🔑 invoice emails: a customer\'s cap refuses first, without spending the organization\'s day', async () => {
+    const organizationId = `org_limits_${suffix}`
+    const day = new Date().toISOString().slice(0, 10)
+    const perCustomer = `fakturly:org:invoice-emails:${organizationId}:client:c_full:${day}`
+    const perOrganization = `fakturly:org:invoice-emails:${organizationId}:${day}`
+    await redis.set(perCustomer, String(INVOICE_EMAILS_PER_CUSTOMER_PER_DAY), 'EX', 600)
+
+    const error = await spendInvoiceEmail(organizationId, 'c_full').catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(RateLimitError)
+    const retryAfter = (error as RateLimitError).retryAfterSeconds
+    expect(Math.abs(retryAfter - secondsUntilTomorrow())).toBeLessThanOrEqual(2)
+    expect(await redis.get(perOrganization)).toBeNull()
+
+    // Another customer of the same seller is unaffected.
+    await spendInvoiceEmail(organizationId, 'c_other')
+    expect(await redis.get(perOrganization)).toBe('1')
   })
 })

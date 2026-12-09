@@ -11,6 +11,7 @@
 // are English, so no check here is left on a default.
 
 import { z } from 'zod'
+import { isSingleLine, NAME_MUST_BE_READABLE, ADDRESS_MUST_BE_ONE_LINE } from './text.ts'
 import { emailSchema } from './auth.validator.ts'
 import {
   isValidOrganisationsnummer,
@@ -41,22 +42,8 @@ const requiredText = (missing: string, wrongType: string) => ({
  * inside a field starts a record of its own. lib/sie.ts neutralises them as
  * well — this refuses them at the door, where the admin can still fix them.
  */
-//
-// Not only control characters (\p{Cc}): also format characters (\p{Cf} —
-// a right-to-left override (U+202E) makes the text after it display
-// backwards, so a name can read as something it is not;
-// zero-width spaces that make two names look identical) and the Unicode line
-// and paragraph separators (\p{Zl}, \p{Zp}), which some programs break
-// lines on. A company name is printed in email subjects and on invoices,
-// where a name that reads differently from what it is, is a phishing tool.
-//
-// And the characters that are letters to Unicode but print as nothing: the
-// Hangul fillers (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille
-// pattern (U+2800). None is a format character, so \p{Cf} lets them
-// through, yet each makes a name or address look emptier — or more like
-// another one — than it is (round 7).
-const CONTROL_CHARACTER = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0\u2800]/u
-const isSingleLine = (text: string) => !CONTROL_CHARACTER.test(text)
+// What counts as unreadable — and why — is validators/text.ts, shared with
+// the customer's name and address.
 
 /**
  * Organisationsnummer: ten digits, stored as NNNNNN-NNNN.
@@ -125,7 +112,7 @@ export const organizationNameSchema = z
   .trim()
   .min(1, { message: 'Ange företagets namn' })
   .max(200, { message: 'Namnet får vara högst 200 tecken' })
-  .refine(isSingleLine, { message: 'Namnet får inte innehålla radbrytningar, kontrolltecken eller osynliga tecken' })
+  .refine(isSingleLine, { message: NAME_MUST_BE_READABLE })
 
 // Required: a Swedish invoice must state the seller's address.
 const addressField = z
@@ -133,7 +120,7 @@ const addressField = z
   .trim()
   .min(1, { message: 'Ange företagets adress' })
   .max(300, { message: 'Adressen får vara högst 300 tecken' })
-  .refine(isSingleLine, { message: 'Adressen ska stå på en rad, utan radbrytningar, kontrolltecken eller osynliga tecken' })
+  .refine(isSingleLine, { message: ADDRESS_MUST_BE_ONE_LINE })
 
 // Where customers' replies to invoice emails go. Type and length are
 // checked here, in Swedish, before the shared emailSchema (whose own type

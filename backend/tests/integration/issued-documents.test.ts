@@ -26,6 +26,9 @@ import {
   uniqueSuffix,
   testPasswordHash,
   pdfText,
+  redis,
+  clearInvoiceEmailBudgets,
+  deleteIssuedDocuments,
   prisma
 } from '../helpers.ts'
 import { VatRate } from '../../src/lib/money.ts'
@@ -33,6 +36,8 @@ import * as invoiceRepository from '../../src/repositories/invoice.repository.ts
 import * as clientRepository from '../../src/repositories/client.repository.ts'
 import * as issuedDocumentRepository from '../../src/repositories/issuedDocument.repository.ts'
 import { buyerFor } from '../../src/services/pdf.service.tsx'
+import { secondsUntilTomorrow, INVOICE_EMAILS_PER_CUSTOMER_PER_DAY, INVOICE_EMAILS_PER_DAY } from '../../src/services/sendLimits.service.ts'
+import { env } from '../../src/lib/env.ts'
 
 let app: FastifyInstance
 let organizationId: string
@@ -235,7 +240,7 @@ describe('📄 an issued document is stored once and served as stored', () => {
   test('📄 archived late, it is still the document as issued: no BETALD, no fees, no KREDITERAD', async () => {
     // Issued before the archive, then paid with fees, then downloaded.
     const paid = await sent()
-    await prisma.issuedDocument.deleteMany({ where: { invoiceId: paid } })
+    await deleteIssuedDocuments({ invoiceId: paid })
     await prisma.invoice.update({ where: { id: paid }, data: { reminderFeeOre: 6_000, lateFeeOre: 1_234 } })
     await invoiceRepository.markPaid(organizationId, paid, { stripePaymentId: `pi_sent_${suffix}`, amountOre: 1 })
 
@@ -248,7 +253,7 @@ describe('📄 an issued document is stored once and served as stored', () => {
 
     // Issued, credited, and only then downloaded for the first time.
     const credited = await sent()
-    await prisma.issuedDocument.deleteMany({ where: { invoiceId: credited } })
+    await deleteIssuedDocuments({ invoiceId: credited })
     const note = (await asAdmin()('POST', `/invoices/${credited}/credit-note`)).json().creditNote
     const creditedText = pdfText(await download(adminToken, credited))
     expect(creditedText).toContain('Att betala')
@@ -300,7 +305,7 @@ describe('📄 an issued document is stored once and served as stored', () => {
     const id = await sent()
     // As if issued before this release: no document stored. (Only a test
     // may delete one; src/ cannot — see the last describe.)
-    await prisma.issuedDocument.deleteMany({ where: { invoiceId: id } })
+    await deleteIssuedDocuments({ invoiceId: id })
 
     const first = await download(customerToken, id)
     const rows = await stored(id)
@@ -311,15 +316,30 @@ describe('📄 an issued document is stored once and served as stored', () => {
     expect(again.equals(first)).toBe(true)
   })
 
-  test('🏁 five first downloads at once: one document stored, all five get it', async () => {
+  test('🏁 five first downloads at once: one document stored, all five get it, one audit row', async () => {
     const id = await sent()
-    await prisma.issuedDocument.deleteMany({ where: { invoiceId: id } })
+    await deleteIssuedDocuments({ invoiceId: id })
+    await prisma.auditLog.deleteMany({ where: { action: 'DOCUMENT_ARCHIVED', resourceId: id } }) // test-only reset
 
     const all = await Promise.all(Array.from({ length: 5 }, () => download(adminToken, id)))
     const rows = await stored(id)
 
     expect(rows).toHaveLength(1)
     for (const bytes of all) expect(sha256(bytes)).toBe(rows[0]!.sha256)
+    // Only the insert that won records it: the hash of what was KEPT.
+    const audit = await prisma.auditLog.findMany({ where: { action: 'DOCUMENT_ARCHIVED', resourceId: id } })
+    expect(audit).toHaveLength(1)
+    expect(audit[0]!.details).toMatchObject({ sha256: rows[0]!.sha256 })
+  })
+
+  test('🧾 archiving is audited under the organization, with the hash — a record outside the archive', async () => {
+    const id = await sent()
+    const [row] = await stored(id)
+    const audit = await prisma.auditLog.findMany({ where: { action: 'DOCUMENT_ARCHIVED', resourceId: id } })
+
+    expect(audit).toHaveLength(1)
+    expect(audit[0]!.organizationId).toBe(organizationId)
+    expect(audit[0]!.details).toEqual({ sha256: row!.sha256, bytes: row!.pdf.length })
   })
 
   test('a failed archive at issue does not fail the send; the first download archives it', async () => {
@@ -374,7 +394,7 @@ describe('🗄️ the archive is append-only in the database', () => {
   test('a row whose hash is not the hash of its bytes cannot be inserted', async () => {
     // An issued invoice with no document yet, so only the CHECK can refuse.
     const other = await sent()
-    await prisma.issuedDocument.deleteMany({ where: { invoiceId: other } })
+    await deleteIssuedDocuments({ invoiceId: other })
     await expect(
       (async () =>
         prisma.issuedDocument.create({
@@ -431,5 +451,184 @@ describe('📜 src/ has no update and no delete of IssuedDocument', () => {
       }
     }
     expect(hits).toEqual(ALLOWED)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Before anything is issued (round-7 security audit)
+// ─────────────────────────────────────────────────────────────
+
+describe('📮 a send is refused BEFORE anything is issued', () => {
+  const day = () => new Date().toISOString().slice(0, 10)
+  const expectStillDraft = async (id: string) => {
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id } })).status).toBe('DRAFT')
+    expect(await stored(id)).toHaveLength(0)
+    expect(await prisma.auditLog.count({ where: { action: 'INVOICE_SENT', resourceId: id } })).toBe(0)
+  }
+
+  test(`🔑 at most ${INVOICE_EMAILS_PER_CUSTOMER_PER_DAY} invoice emails a day to one customer: 429 until midnight, nothing issued`, async () => {
+    await redis.set(
+      `fakturly:org:invoice-emails:${organizationId}:client:${customer.id}:${day()}`,
+      String(INVOICE_EMAILS_PER_CUSTOMER_PER_DAY),
+      'EX',
+      600
+    )
+    try {
+      const id = await draft()
+      const res = await asAdmin()('POST', `/invoices/${id}/send`)
+
+      expect(res.statusCode).toBe(429)
+      expect(res.json().error.message).toContain('den här kunden')
+      expect(Math.abs(Number(res.headers['retry-after']) - secondsUntilTomorrow())).toBeLessThanOrEqual(2)
+      await expectStillDraft(id)
+    } finally {
+      await clearInvoiceEmailBudgets()
+    }
+  })
+
+  test(`…and at most ${INVOICE_EMAILS_PER_DAY} a day for the whole organization`, async () => {
+    await redis.set(`fakturly:org:invoice-emails:${organizationId}:${day()}`, String(INVOICE_EMAILS_PER_DAY), 'EX', 600)
+    try {
+      const id = await draft()
+      const res = await asAdmin()('POST', `/invoices/${id}/send`)
+
+      expect(res.statusCode).toBe(429)
+      expect(res.json().error.message).toContain('skickade fakturor')
+      await expectStillDraft(id)
+    } finally {
+      await clearInvoiceEmailBudgets()
+    }
+  })
+
+  test('🖨️ an invoice the renderer cannot draw is refused with 422 — never issued, its budget unspent', async () => {
+    // Forty lines of 500 characters: valid input, and today past what the
+    // line table can lay out (a known react-pdf crash; ADR 56).
+    const res = await asAdmin()('POST', '/invoices', {
+      clientId: customer.id,
+      dueDate: '2027-01-31T00:00:00.000Z',
+      items: Array.from({ length: 40 }, (_, i) => ({
+        // Real words: the crash needs lines that word-wrap.
+        description: `Rad ${i}: ${'lång beskrivning '.repeat(40)}`.slice(0, 500),
+        quantity: 1,
+        unitPriceOre: 10_000,
+        vatRate: VatRate.STANDARD
+      }))
+    })
+    expect(res.statusCode).toBe(201)
+    const id: string = res.json().invoice.id
+    const budget = `fakturly:org:invoice-emails:${organizationId}:client:${customer.id}:${day()}`
+    const spentBefore = await redis.get(budget)
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const send = await asAdmin()('POST', `/invoices/${id}/send`)
+      expect(send.statusCode).toBe(422)
+      expect(send.json().error.message).toContain('kan inte göras till en PDF')
+      await expectStillDraft(id)
+      expect(await redis.get(budget)).toBe(spentBefore)
+
+      // Its preview says the same, instead of a 500.
+      const preview = await asAdmin()('GET', `/invoices/${id}/pdf`)
+      expect(preview.statusCode).toBe(422)
+    } finally {
+      logged.mockRestore()
+    }
+  })
+
+  test('a customer name or address over two lines is refused — it would open every email and be frozen on documents', async () => {
+    const created = await asAdmin()('POST', '/clients', {
+      email: `flerrad-${suffix}@kund.se`,
+      name: 'Kund AB\nDitt konto är låst – logga in på'
+    })
+    expect(created.statusCode).toBe(400)
+
+    const patched = await asAdmin()('PATCH', `/clients/${customer.id}`, { address: 'Gatan 1\nVåning 2' })
+    expect(patched.statusCode).toBe(400)
+    expect((await prisma.client.findUniqueOrThrow({ where: { id: customer.id } })).address).toBe(ORIGINAL_ADDRESS)
+  })
+
+  test('🎭 in the public demo, every document says on its face that it is not a real invoice', async () => {
+    const id = await draft()
+    const demo = env as { DEMO_MODE: boolean }
+    demo.DEMO_MODE = true
+    try {
+      expect(pdfText(await download(adminToken, id))).toContain('INTE EN RIKTIG FAKTURA. BETALA INTE.')
+    } finally {
+      demo.DEMO_MODE = false
+    }
+    expect(pdfText(await download(adminToken, id))).not.toContain('BETALA INTE')
+  })
+})
+
+describe('🗄️ the database guards the archive and the issued invoice (migration 20261210110000)', () => {
+  let issued: string
+  let otherCustomer: string
+  class RolledBack extends Error {}
+
+  beforeAll(async () => {
+    issued = await sent()
+    otherCustomer = (await asAdmin()('POST', '/clients', { email: `annan-${suffix}@kund.se`, name: 'Annan Kund AB' })).json().client.id
+    userIds.push((await withUserId({ id: otherCustomer })).userId)
+  })
+
+  // Each attempt runs in a transaction that is rolled back whatever
+  // happens, so a guard that failed could not take real rows with it.
+  const attempt = async (body: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<unknown>) =>
+    prisma
+      .$transaction(async (tx) => {
+        await body(tx)
+        throw new RolledBack()
+      })
+      .catch((e: unknown) => e)
+
+  test('DELETE is refused unless the transaction declares a wipe', async () => {
+    const refused = await attempt((tx) => tx.issuedDocument.deleteMany({ where: { invoiceId: issued } }))
+    expect(String(refused)).toContain('cannot be removed')
+
+    const declared = await attempt(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('fakturly.archive_wipe', 'on', true)`
+      await tx.issuedDocument.deleteMany({ where: { invoiceId: issued } })
+    })
+    expect(declared).toBeInstanceOf(RolledBack) // allowed — and rolled back
+    expect(await stored(issued)).toHaveLength(1)
+  })
+
+  test('TRUNCATE is refused', async () => {
+    const refused = await attempt((tx) => tx.$executeRaw`TRUNCATE "IssuedDocument"`)
+    expect(String(refused)).toContain('cannot be removed')
+    expect(await stored(issued)).toHaveLength(1)
+  })
+
+  test('a draft cannot have a document', async () => {
+    const id = await draft()
+    const bytes = new Uint8Array([37, 80, 68, 70])
+    const error = await issuedDocumentRepository
+      .insertIssuedDocumentOnce(organizationId, id, { sha256: sha256(bytes), pdf: bytes })
+      .then(() => null, (e: unknown) => e)
+    expect(String(error)).toContain('a draft has no document')
+    expect(await stored(id)).toHaveLength(0)
+  })
+
+  const CHANGES: Array<[string, () => Record<string, unknown>]> = [
+    ['its customer', () => ({ clientId: otherCustomer })],
+    ['its number', () => ({ invoiceNumber: `9999-${suffix}` })],
+    ['its total', () => ({ grossTotalOre: 1 })],
+    ['its VAT', () => ({ vatTotalOre: 0 })],
+    ['its due date', () => ({ dueDate: new Date('2030-01-01T00:00:00.000Z') })],
+    ['its issue date', () => ({ issueDate: new Date('2020-01-01T00:00:00.000Z') })],
+    ['its currency', () => ({ currency: 'EUR' })]
+  ]
+
+  test.each(CHANGES)('an issued invoice cannot change %s', async (_what, change) => {
+    const before = await prisma.invoice.findUniqueOrThrow({ where: { id: issued } })
+    const refused = await attempt((tx) => tx.invoice.update({ where: { id: issued }, data: change() }))
+    expect(String(refused)).toContain('cannot change what it says')
+    expect(await prisma.invoice.findUniqueOrThrow({ where: { id: issued } })).toEqual(before)
+  })
+
+  test('…while what happens to it afterwards still can: fees, payment, status', async () => {
+    const outcome = await attempt((tx) =>
+      tx.invoice.update({ where: { id: issued }, data: { reminderFeeOre: 6_000, lateFeeOre: 100, status: 'OVERDUE' } })
+    )
+    expect(outcome).toBeInstanceOf(RolledBack)
   })
 })

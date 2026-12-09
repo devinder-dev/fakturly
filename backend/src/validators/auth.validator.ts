@@ -8,6 +8,7 @@
 // Error messages are Swedish because they are shown to Swedish users.
 
 import { z } from 'zod'
+import { isSingleLine, NAME_MUST_BE_READABLE, ADDRESS_MUST_BE_ONE_LINE } from './text.ts'
 
 // ─────────────────────────────────────────────────────────────
 // Email
@@ -91,11 +92,27 @@ export const setPasswordSchema = z.object({
 // An admin creates a new client. Note what is NOT here: no `role` field.
 // The role is always set server-side. Reading role from a request body would
 // let anyone make themselves an ADMIN.
+// A customer's name and address: one readable line each (round-7 security
+// audit). The name opens every email we send the customer, from our domain
+// — multi-line text there was a way to write a whole message in our name.
+// Shared with PATCH /clients/:id, so the rule cannot differ between the two.
+export const customerNameSchema = z
+  .string()
+  .trim()
+  .min(1, 'Namn krävs')
+  .max(200)
+  .refine(isSingleLine, { message: NAME_MUST_BE_READABLE })
+export const customerAddressSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .refine(isSingleLine, { message: ADDRESS_MUST_BE_ONE_LINE })
+
 export const createClientSchema = z.object({
   email: emailSchema,
-  name: z.string().trim().min(1, 'Namn krävs').max(200),
+  name: customerNameSchema,
   phone: z.string().trim().max(50).optional(),
-  address: z.string().trim().max(500).optional()
+  address: customerAddressSchema.optional()
 })
 
 // ─────────────────────────────────────────────────────────────

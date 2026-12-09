@@ -4,7 +4,7 @@
 // scheme Stripe uses. So the signature path — including rejection — is really
 // exercised, rather than skipped until production.
 
-import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
+import { describe, test, expect, beforeAll, beforeEach, afterAll, spyOn } from 'bun:test'
 import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
@@ -18,7 +18,8 @@ import {
   cleanupOrganizations,
   uniqueSuffix,
   prisma,
-  redis
+  redis,
+  clearInvoiceEmailBudgets
 } from '../helpers.ts'
 import { signStubPayload } from '../../src/lib/stripe.ts'
 import * as stripe from '../../src/lib/stripe.ts'
@@ -38,6 +39,10 @@ const userIds: string[] = []
 const eventIds: string[] = []
 
 const asAdmin = () => authed(app, adminToken)
+
+// This suite sends dozens of invoices to one test customer; the daily cap
+// of twenty per customer is for real sellers, not for fixtures.
+beforeEach(clearInvoiceEmailBudgets)
 
 beforeAll(async () => {
   app = await buildTestApp()

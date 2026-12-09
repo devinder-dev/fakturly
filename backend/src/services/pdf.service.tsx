@@ -26,8 +26,10 @@ import * as issuedDocumentRepository from '../repositories/issuedDocument.reposi
 import type { OrganizationRecord } from '../repositories/organization.repository.ts'
 import type { ClientRecord } from '../repositories/client.repository.ts'
 import type { StoredDocument } from '../repositories/issuedDocument.repository.ts'
-import { NotFoundError } from '../lib/errors.ts'
+import { BusinessRuleError, NotFoundError } from '../lib/errors.ts'
 import { captureException } from '../lib/sentry.ts'
+import { env } from '../lib/env.ts'
+import { record, AuditAction, AuditResource } from './audit.service.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 
 /**
@@ -157,6 +159,7 @@ export async function renderInvoicePdf(invoice: InvoiceRecord): Promise<Rendered
       termsDays={termsInDays(invoice.issueDate, invoice.dueDate)}
       ocrReference={ocrReference(invoice.invoiceNumber)}
       reminderFeeOre={REMINDER_FEE_ORE}
+      demo={env.DEMO_MODE}
     />
   )
 
@@ -212,14 +215,62 @@ export async function archiveIssuedDocument(invoice: InvoiceRecord): Promise<Sto
   if (existing) return verified(invoice, existing)
 
   const { bytes } = await renderInvoicePdf(asIssued(invoice))
-  await issuedDocumentRepository.insertIssuedDocumentOnce(invoice.organizationId, invoice.id, {
-    sha256: sha256Hex(bytes),
+  const sha256 = sha256Hex(bytes)
+  const storedNow = await issuedDocumentRepository.insertIssuedDocumentOnce(invoice.organizationId, invoice.id, {
+    sha256,
     pdf: new Uint8Array(bytes)
   })
+
+  if (storedNow) {
+    // Only the call whose insert won records it — so exactly one row per
+    // document, holding the hash of what was KEPT. In the audit log, outside
+    // the archive: a file later swapped together with its own hash still
+    // disagrees with this row.
+    await record({
+      action: AuditAction.DOCUMENT_ARCHIVED,
+      resource: AuditResource.INVOICE,
+      userId: null,
+      organizationId: invoice.organizationId,
+      resourceId: invoice.id,
+      details: { sha256, bytes: bytes.length }
+    })
+  }
 
   const stored = await issuedDocumentRepository.findIssuedDocument(invoice.organizationId, invoice.id)
   if (!stored) throw new Error(`The archived document of invoice ${invoice.id} was not stored`)
   return verified(invoice, stored)
+}
+
+/** The 422 for a document the renderer cannot draw. */
+const unprintable = () =>
+  new BusinessRuleError(
+    'Fakturan kan inte göras till en PDF och har inte skickats. Mycket många eller mycket långa rader kan behöva delas upp på flera fakturor.'
+  )
+
+/**
+ * Renders a draft, or throws a 422 if the renderer cannot draw it. The
+ * cause is logged — today a known layout bug in the line table with many
+ * long lines (ADR 56, round-7 security audit).
+ */
+async function renderDraftOrRefuse(invoice: InvoiceRecord): Promise<RenderedPdf> {
+  try {
+    return await renderInvoicePdf(invoice)
+  } catch (error) {
+    if (error instanceof NotFoundError) throw error
+    console.error('[pdf] invoice cannot be rendered', { invoiceId: invoice.id, error })
+    captureException(error, { invoiceId: invoice.id })
+    throw unprintable()
+  }
+}
+
+/**
+ * Called BEFORE an invoice is sent (round-7 security audit, L5): its
+ * document is stored at issue and served for ever, so one the renderer
+ * cannot draw must never be issued. Same data as the document it becomes —
+ * only the status differs, and the stamps a status adds are short.
+ */
+export async function assertPrintable(invoice: InvoiceRecord): Promise<void> {
+  await renderDraftOrRefuse(invoice)
 }
 
 /**
@@ -247,7 +298,9 @@ export async function archiveAtIssue(invoice: InvoiceRecord): Promise<void> {
  * right to see the invoice was decided before this is reached.
  */
 export async function documentForDownload(invoice: InvoiceRecord): Promise<RenderedPdf> {
-  if (invoice.status === 'DRAFT') return renderInvoicePdf(invoice)
+  // A preview the renderer cannot draw is the admin's to fix (split the
+  // lines), so a 422 that says so — not a 500.
+  if (invoice.status === 'DRAFT') return renderDraftOrRefuse(invoice)
   const stored = await archiveIssuedDocument(invoice)
   return { bytes: Buffer.from(stored.pdf), filename: filenameOf(invoice) }
 }

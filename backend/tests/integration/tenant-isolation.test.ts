@@ -23,6 +23,7 @@ import {
   testPasswordHash,
   uniqueSuffix,
   registeredRoutes,
+  deleteIssuedDocuments,
   prisma
 } from '../helpers.ts'
 import { peekLastNumber } from '../../src/repositories/invoiceNumber.repository.ts'
@@ -337,7 +338,7 @@ describe('🗄️ the archive of issued documents is scoped like every tenant ta
     // may; src/ cannot), so only the foreign key can refuse — with the
     // document in place, the unique key would refuse first.
     const fresh = await createInvoice(tokenA, customerOfA.id, true)
-    await prisma.issuedDocument.deleteMany({ where: { invoiceId: fresh } })
+    await deleteIssuedDocuments({ invoiceId: fresh })
 
     const error: unknown = await issuedDocumentRepository
       .insertIssuedDocumentOnce(orgB, fresh, { sha256, pdf: bytes })

@@ -12,8 +12,8 @@ import { record, AuditAction, AuditResource } from './audit.service.ts'
 import { sendInvoiceEmail, sellerOf } from './email.service.ts'
 import { getEmailQueue } from '../jobs/queues.ts'
 import { NotFoundError, BusinessRuleError, RateLimitError } from '../lib/errors.ts'
-import { spendCustomerEmail } from './sendLimits.service.ts'
-import { archiveAtIssue } from './pdf.service.tsx'
+import { spendCustomerEmail, spendInvoiceEmail } from './sendLimits.service.ts'
+import { archiveAtIssue, assertPrintable } from './pdf.service.tsx'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 import type { CreateInvoiceInput, InvoiceListQuery } from '../validators/invoice.validator.ts'
 import type { Actor, AuthenticatedUser } from '../types/auth.ts'
@@ -252,6 +252,16 @@ export async function sendInvoice(
       `En faktura med status ${invoice.status} kan inte skickas`
     )
   }
+
+  // Two checks that must pass BEFORE anything is issued — an invoice that
+  // is numbered, frozen and emailed cannot be taken back (round-7 security
+  // audit):
+  // 1. It can be printed. Its document is stored at issue and served for
+  //    ever; one the renderer cannot draw would be an issued invoice whose
+  //    every download is a 500.
+  await assertPrintable(invoice)
+  // 2. Its email fits today's budgets (per customer, per organization).
+  await spendInvoiceEmail(actor.organizationId, invoice.clientId)
 
   // Status change and ledger entry in one transaction. The expected status is
   // in the WHERE clause, so two concurrent sends cannot both succeed — the

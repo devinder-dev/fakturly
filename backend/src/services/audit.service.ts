@@ -47,6 +47,11 @@ export const AuditAction = {
   CLIENT_CREATED: 'CLIENT_CREATED',
   CLIENT_UPDATED: 'CLIENT_UPDATED',
   INVOICE_CREATED: 'INVOICE_CREATED',
+  /** An issued invoice's PDF was stored in the archive; details hold its
+   *  sha256 and size. No acting user (it happens at issue, or on a first
+   *  download by anyone allowed to see it). The record of the hash OUTSIDE
+   *  the archive: a stored file that no longer matches it was changed. */
+  DOCUMENT_ARCHIVED: 'DOCUMENT_ARCHIVED',
   INVOICE_SENT: 'INVOICE_SENT',
   INVOICE_DELETED: 'INVOICE_DELETED',
   PAYMENT_LINK_CREATED: 'PAYMENT_LINK_CREATED',

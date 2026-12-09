@@ -1685,9 +1685,9 @@ cross-tenant test suite with a coverage guard (later).
     WHERE of the write (`reminderSentAt` older than a day), so two clicks
     at once cannot both send; 429 with the time left. Each reminder counts
     toward the 200 customer emails a day.
-  - *Not counted:* the email that goes with SENDING an invoice. Each one
-    issues a numbered document, to a customer already counted when added,
-    and month-end billing of a few hundred customers is ordinary work.
+  - *Invoice emails* were first left uncounted (month-end billing); the
+    round-7 security audit showed why that was wrong, and they now have
+    budgets of their own — below.
 - **The company name is operator-only (owner).** Every email we send for a
   seller carries it, from our domain; a tenant able to rename itself
   "Skatteverket" could phish in our name. `PATCH /organization` refuses
@@ -1768,13 +1768,15 @@ cross-tenant test suite with a coverage guard (later).
     `(organizationId, createdAt)`; RLS on; deleted first in
     `wipeEverything` and the tests' cleanup; rows in the isolation suite
     (scoped read, composite-key refusal).
-  - *Append-only, three ways:* the repository has a read and an insert and
+  - *Append-only, four ways:* the repository has a read and an insert and
     nothing else, and a test greps `src/` for any update or delete of the
     table (Prisma or SQL) — the demo's nightly wipe is the one allowed
-    line; a trigger refuses every UPDATE; a CHECK makes the stored hash the
-    database's own `sha256(pdf)`. On every read the hash is computed again:
-    a mismatch is a 500 and an alert, never a different file served as the
-    original.
+    line; triggers refuse every UPDATE, and every DELETE or TRUNCATE not
+    inside a declared wipe (security audit, below); a CHECK makes the
+    stored hash the database's own `sha256(pdf)`; and a `DOCUMENT_ARCHIVED`
+    audit row keeps that hash outside the archive. On every read the hash
+    is computed again: a mismatch is a 500 and an alert, never a different
+    file served as the original.
   - *Race-safe:* the insert is ON CONFLICT DO NOTHING and everyone reads
     back the kept row, so two first downloads at once store one document
     and serve it to both.
@@ -1794,6 +1796,61 @@ cross-tenant test suite with a coverage guard (later).
     test data). A hundred thousand documents are under 500 MB — no object
     storage needed at this scale; a move to it later is a copy plus a
     column, not a redesign.
+
+**Security checkpoint (round-7 audit: 0 critical, 0 high, 1 medium, 4 low,
+4 info), fixed before the round closed** (migration
+`20261210110000_issued_documents_guarded`):
+
+- *M1 — sending an invoice was an uncounted email, opening with text the
+  seller typed.* "Add a stranger as a customer, give it a name that reads
+  like a message, create and send invoices in a loop" mailed the stranger
+  from our domain as fast as the request limit allowed — the flood the
+  reminder gap had just closed, at a higher rate. Now each send is counted
+  BEFORE the invoice is issued, on two budgets of its own: 20 a day per
+  customer (checked first, so a flood at one address cannot use up the
+  seller's day) and 1,000 a day per organization (month-end billing of
+  hundreds of customers fits). Over either: 429, nothing issued. And a
+  customer's name and address follow the company's rule — one readable
+  line (`validators/text.ts`, shared): they open every email and are
+  frozen onto documents. The overdue notice stays uncounted: one per
+  invoice, ever, so bounded by these.
+- *L2 — a spent notice budget silenced the admins too.* After five
+  notified changes in a day, the sixth bankgiro change told no one; a
+  Redis error did the same. Now the admins are always told — their
+  accounts are made by the operator, so they are no one's stranger — and
+  the budget counts only the notice to the previous company address. The
+  two halves fail separately.
+- *L3 — the archive refused UPDATE only.* DELETE then INSERT of a forged
+  file with its own matching hash, or TRUNCATE, went through. Now both are
+  refused unless the transaction declares a wipe (`SET LOCAL
+  fakturly.archive_wipe = 'on'` — the demo's nightly reset and the tests'
+  cleanup); an insert is refused for a draft; and the hash is recorded in
+  the audit log (`DOCUMENT_ARCHIVED`, written by the insert that won).
+  Against someone with the database password the flag is no barrier — the
+  audit row is the record they would also have to rewrite.
+- *L4 — the invisible-character list missed six characters* (U+034F,
+  U+17B4/5, U+180B, U+FE0F, U+E0100). The hand-kept list is replaced by
+  Unicode's `Default_Ignorable_Code_Point` property, plus U+2800.
+- *L5 — an invoice the renderer cannot draw was issued anyway,* with no
+  stored document and a 500 on every download. Reproduced: 40 lines of
+  500 characters crash react-pdf's line table (`unsupported number` in
+  pdfkit's `clipBorderTop`); 30 render. A send now renders the invoice
+  first and refuses with 422 ("dela upp den på flera fakturor") before
+  anything is issued or counted; a draft's preview answers the same 422
+  instead of a 500. **Open:** the layout bug itself — dropping `wrap=
+  {false}` on the rows fixes 40 lines but not 100; left for a template
+  pass.
+- *Info done:* the daily caps' Retry-After is the time to UTC midnight,
+  when the day's key changes (it was the key's two-day TTL); adding an
+  existing login is audited `LOGIN_REMINDER_SENT`, so the record of what
+  was emailed is complete; the freeze trigger now covers everything an
+  issued document is made of — organization, customer, number, kind,
+  currency, totals, dates, what it credits; in DEMO_MODE every PDF says
+  "DEMO – INTE EN RIKTIG FAKTURA. BETALA INTE.", since line texts and
+  addresses are free text the next visitor downloads.
+- *Left:* `InvoiceItem` rows of an issued invoice are not frozen in the
+  database (no code writes them after issue; a trigger there needs the
+  same wipe escape hatch as the archive).
 
 **Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
 scoped is left printing another tenant's details. The release still waits

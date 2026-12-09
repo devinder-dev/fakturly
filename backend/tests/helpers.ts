@@ -16,7 +16,7 @@ import { prisma } from '../src/lib/prisma.ts'
 import { redis } from '../src/lib/redis.ts'
 import { hashPassword } from '../src/services/password.service.ts'
 import type { FastifyInstance } from 'fastify'
-import type { Role } from '../src/generated/prisma/client.ts'
+import type { Prisma, Role } from '../src/generated/prisma/client.ts'
 
 /** Password used by every test user. Long enough to satisfy the real policy. */
 export const TEST_PASSWORD = 'ett riktigt bra lösenord för tester'
@@ -35,6 +35,29 @@ export async function testPasswordHash(): Promise<string> {
  * this, a re-run after a failed cleanup hits a unique constraint and the
  * failure looks like a bug in the code rather than leftover state.
  */
+/**
+ * Resets every organization's invoice-email budgets (20 per customer and
+ * 1,000 per organization a day). For suites that send more than twenty
+ * invoices to one test customer — real use does not, a test fixture does.
+ */
+export async function clearInvoiceEmailBudgets(): Promise<void> {
+  const keys = await redis.keys('fakturly:org:invoice-emails:*')
+  if (keys.length > 0) await redis.del(...keys)
+}
+
+/**
+ * Deletes archived documents — which the database refuses unless the
+ * transaction declares a wipe (migration 20261210110000). Tests clean up
+ * after themselves and simulate "issued before the archive existed"; src/
+ * has no such path but the demo's nightly wipe.
+ */
+export async function deleteIssuedDocuments(where: Prisma.IssuedDocumentWhereInput): Promise<void> {
+  await prisma.$transaction([
+    prisma.$executeRaw`SELECT set_config('fakturly.archive_wipe', 'on', true)`,
+    prisma.issuedDocument.deleteMany({ where })
+  ])
+}
+
 /**
  * The text a PDF shows, in drawing order, joined by " | ".
  *
@@ -146,6 +169,7 @@ export async function clearRateLimits(): Promise<void> {
     'fakturly:invite:resend:*',
     'fakturly:org:customer-emails:*',
     'fakturly:org:change-notices:*',
+    'fakturly:org:invoice-emails:*',
     'fakturly:checkout:settling:*'
   ]) {
     const keys = await redis.keys(pattern)
@@ -342,7 +366,7 @@ export async function cleanupUsers(userIds: string[]): Promise<void> {
 
     if (invoiceIds.length > 0) {
       // Archived PDFs first: their foreign key refuses to let the invoice go.
-      await prisma.issuedDocument.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
+      await deleteIssuedDocuments({ invoiceId: { in: invoiceIds } })
       await prisma.transaction.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
       await prisma.emailLog.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
       await prisma.invoiceItem.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
@@ -390,7 +414,7 @@ export async function cleanupOrganizations(organizationIds: string[]): Promise<v
   })
   // Normally gone with their invoices above; this catches one whose invoice
   // outlived its customer's cleanup, so the organization can go.
-  await prisma.issuedDocument.deleteMany({ where: { organizationId: { in: organizationIds } } })
+  await deleteIssuedDocuments({ organizationId: { in: organizationIds } })
   await prisma.organization.deleteMany({ where: { id: { in: organizationIds } } })
 }
 

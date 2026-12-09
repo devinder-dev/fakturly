@@ -271,7 +271,16 @@ describe('/organization — the admin\'s own company', () => {
     ['the Hangul jungseong filler', '\u1160'],
     ['the Hangul filler', '\u3164'],
     ['the halfwidth Hangul filler', '\uFFA0'],
-    ['the blank Braille pattern', '\u2800']
+    ['the blank Braille pattern', '\u2800'],
+    // Found by the round-7 security audit: each printed as nothing and got
+    // through a hand-kept list. Now the Default_Ignorable_Code_Point
+    // property (validators/text.ts).
+    ['the combining grapheme joiner', '\u034F'],
+    ['a Khmer inherent vowel', '\u17B4'],
+    ['the other Khmer inherent vowel', '\u17B5'],
+    ['a Mongolian variation selector', '\u180B'],
+    ['variation selector 16', '\uFE0F'],
+    ['a supplementary variation selector', '\u{E0100}']
   ] as const
 
   test.each(UNREADABLE)('the address refuses %s — it would read as something it is not', async (_what, character) => {
@@ -385,7 +394,7 @@ describe('/organization — the admin\'s own company', () => {
     expect(res.json().entries[0].details.changed.bankgiro).toEqual({ from: '5050-1055', to: '123-4566' })
   })
 
-  test('🔑 at most 5 change notices a day: the 6th change is saved and audited, its notice skipped — loudly', async () => {
+  test('🔑 at most 5 notices a day to the previous address: the 6th change is saved, audited and still told to the admins', async () => {
     const day = new Date().toISOString().slice(0, 10)
     await redis.set(`fakturly:org:change-notices:${orgB}:${day}`, '5', 'EX', 60)
     const logged = spyOn(console, 'error').mockImplementation(() => {})
@@ -393,8 +402,11 @@ describe('/organization — the admin\'s own company', () => {
       const emails = await capturingEmails(async () => {
         expect((await asB()('PATCH', '/organization', { bankgiro: '540-2961' })).statusCode).toBe(200)
       })
-      expect(emails).toHaveLength(0)
-      expect(logged.mock.calls.some(([message]) => String(message).includes('notice skipped'))).toBe(true)
+      // The admin is told — a budget must never hide a bankgiro change from
+      // the people it can cost; only the previous address goes unmailed.
+      expect(emails.map((email) => email.to)).toEqual([`seller-b-${suffix}@fakturly.se`])
+      expect(emails[0]!.text).toContain('Bankgiro: 123-4566 → 540-2961')
+      expect(logged.mock.calls.some(([message]) => String(message).includes('previous address not notified'))).toBe(true)
     } finally {
       logged.mockRestore()
       await clearRateLimits()
@@ -414,12 +426,30 @@ describe('/organization — the admin\'s own company', () => {
     const logged = spyOn(console, 'error').mockImplementation(() => {})
     try {
       expect((await asB()('PATCH', '/organization', { bankgiro: '5050-1055' })).statusCode).toBe(200)
-      expect(logged.mock.calls.some(([message]) => String(message).includes('change notice failed'))).toBe(true)
+      // The email layer logs its own failures and never throws; nothing
+      // escapes as an error, and the change stands.
+      expect(logged.mock.calls.length).toBeGreaterThan(0)
     } finally {
       failing.mockRestore()
       logged.mockRestore()
     }
     expect((await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).bankgiro).toBe('5050-1055')
+  })
+
+  test('a Redis failure on the budget still tells the admins, and fails only the previous-address notice', async () => {
+    const budget = spyOn(redis, 'eval').mockRejectedValue(new Error('redis down'))
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const emails = await capturingEmails(async () => {
+        expect((await asB()('PATCH', '/organization', { bankgiro: '540-2961' })).statusCode).toBe(200)
+      })
+      expect(emails.map((email) => email.to)).toEqual([`seller-b-${suffix}@fakturly.se`])
+      expect(logged.mock.calls.some(([message]) => String(message).includes('previous address failed'))).toBe(true)
+    } finally {
+      budget.mockRestore()
+      logged.mockRestore()
+    }
+    expect((await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).bankgiro).toBe('540-2961')
   })
 
   test('🏁 five changes at once: each "from" is what that change replaced — the read is under the row lock', async () => {
@@ -685,10 +715,24 @@ describe('POST /clients/{id}/resend-invite — one answer for every login', () =
     expect(pending.length).toBeGreaterThan(0)
     expect(pending.every((row) => row.action === 'INVITE_SENT' && row.organizationId === null)).toBe(true)
 
-    // Added by B as an existing login: no row then; each resend after it, one.
+    // Added by B as an existing login: one row then, and one per resend.
     const activated = await actions(activatedUser)
     expect(activated.length).toBeGreaterThan(0)
     expect(activated.every((row) => row.action === 'LOGIN_REMINDER_SENT' && row.organizationId === null)).toBe(true)
+  })
+
+  test('adding an existing login is recorded too — LOGIN_REMINDER_SENT, under no organization', async () => {
+    const email = `aktiv-igen-${suffix}@kund.se`
+    const userId = (await createTestUser(orgA, email, 'CLIENT')).id
+    userIds.push(userId)
+    expect((await asB()('POST', '/clients', { email, name: 'Aktiv igen' })).statusCode).toBe(201)
+
+    const rows = await prisma.auditLog.findMany({
+      where: { resourceId: userId, action: { in: ['INVITE_SENT', 'LOGIN_REMINDER_SENT'] } },
+      select: { action: true, organizationId: true }
+    })
+    expect(rows).toEqual([{ action: 'LOGIN_REMINDER_SENT', organizationId: null }])
+    await clearRateLimits()
   })
 
   test('at most 3 per customer per hour, counted per customer record', async () => {

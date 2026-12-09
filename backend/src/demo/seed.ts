@@ -400,7 +400,11 @@ async function wipeEverything(): Promise<void> {
     // First: an archived document points at its invoice, and the foreign
     // key refuses to drop an invoice that still has one. The ONLY delete of
     // IssuedDocument in src/ — the demo's whole database goes every night;
-    // a test keeps every other path from ever removing an archived document.
+    // a test keeps every other path from ever removing an archived document,
+    // and the database refuses a delete unless the transaction declares a
+    // wipe, as this line does (set_config(…, true) = SET LOCAL: it ends
+    // with this transaction).
+    prisma.$executeRaw`SELECT set_config('fakturly.archive_wipe', 'on', true)`,
     prisma.issuedDocument.deleteMany(),
     prisma.transaction.deleteMany(),
     prisma.invoiceItem.deleteMany(),

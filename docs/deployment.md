@@ -114,14 +114,15 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries eight migrations, applied on boot in order:
+The release carries nine migrations, applied on boot in order:
 `20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
 `20261015092148_password_set_at`,
 `20261208140000_credit_note_same_organization`,
 `20261209090000_invoice_seller_snapshot`,
 `20261209120000_seller_safeguards`,
-`20261210090000_issued_invoice_never_draft_again` and
-`20261210100000_issued_documents`. **The previous release cannot
+`20261210090000_issued_invoice_never_draft_again`,
+`20261210100000_issued_documents` and
+`20261210110000_issued_documents_guarded`. **The previous release cannot
 write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
@@ -294,11 +295,42 @@ invoice and adds the archive of issued PDFs (ADR 56, round 7).
   older code never reads. Older code renders every download live again,
   including the status stamps; documents stored meanwhile stay in the
   table.
+- **…except on the demo.** The older release's nightly reset deletes every
+  invoice, and an invoice with a stored document cannot be deleted (the
+  archive's foreign key). The demo's archive holds only demo data, so the
+  rollback migration for a DEMO_MODE deployment also empties it, with the
+  wipe declared (a plain DELETE is refused):
+
+  ```sql
+  SET LOCAL fakturly.archive_wipe = 'on';
+  DELETE FROM "IssuedDocument";
+  ```
+
+  Never on a deployment with real customers: there the archive is the
+  record of what was sent.
 - **Rolling forward after such a rollback:** invoices issued by the older
   code have no buyer and no stored document. A new migration backfills
   their buyer from their customer and re-adds the CHECK, in that order;
   their documents are archived on first download, as for any invoice from
   before the archive.
+
+**`20261210110000_issued_documents_guarded`** (round-7 security audit)
+adds three triggers and widens one; no data changes, no long locks.
+
+- `IssuedDocument` refuses DELETE and TRUNCATE unless the transaction has
+  run `SET LOCAL fakturly.archive_wipe = 'on'`, and refuses a document
+  for a draft. **Anyone emptying the table by hand** — a demo repair, a
+  restore — sets that flag in the same transaction, or is refused. The
+  app's own nightly demo reset does.
+- `invoice_issued_frozen` now also refuses changes to an issued invoice's
+  organization, customer, number, kind, currency, totals, dates and the
+  invoice it credits. Older code never changes those after issue, so a
+  code-only rollback leaves both in place.
+- Removing them, should it ever be needed, is `DROP TRIGGER` for
+  `issued_document_no_delete`, `issued_document_no_truncate` and
+  `issued_document_of_issued_invoice` (then `DROP FUNCTION
+  "issued_document_no_removal"()` and
+  `"issued_document_of_issued_invoice"()`), in a new migration.
 
 ## 3. Frontend — Vercel
 

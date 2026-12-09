@@ -224,21 +224,27 @@ async function noticeOfChange(
 ): Promise<void> {
   if (!changes.some((change) => NOTIFY_ON.has(change.field))) return
 
+  const changedAt = new Date()
+  // Never throws: the change is saved, audited and answered 200 whatever
+  // happens to the emails. Each half fails on its own, so a Redis or mail
+  // error in one cannot silence the other.
+  const failed = (step: string) => (error: unknown) => {
+    console.error(`[organization] ${step} failed after the change was saved`, {
+      organizationId: after.id,
+      error: error instanceof Error ? error.message : String(error)
+    })
+    captureException(error, { organizationId: after.id })
+  }
+
+  // 1. The admins, always, with every value from → to. Their accounts are
+  //    made by the operator, so this mails no one a seller picked — and no
+  //    budget may silence it: the sixth bankgiro change of the day is the
+  //    one that most needs telling (round-7 security audit, L2).
+  const adminAddresses = new Set<string>()
   try {
-    if (!(await spendChangeNotice(after.id))) {
-      console.error('[organization] change notice budget spent for today — notice skipped', {
-        organizationId: after.id,
-        fields: changes.map((change) => change.field)
-      })
-      captureException(new Error('Change notice budget spent; notice skipped'), { organizationId: after.id })
-      return
-    }
-
-    const changedAt = new Date()
     const admins = await userRepository.findAdminsOfOrganization(after.id)
-    const adminAddresses = new Set(admins.map((admin) => admin.email.toLowerCase()))
-
     for (const admin of admins) {
+      adminAddresses.add(admin.email.toLowerCase())
       await sendChangeNoticeToAdmin({
         to: admin.email,
         organizationName: after.name,
@@ -252,21 +258,32 @@ async function noticeOfChange(
         userId: admin.id
       })
     }
-
-    // An admin's own address already got the full notice above.
-    if (!adminAddresses.has(before.email.toLowerCase())) {
-      await sendChangeNoticeToPreviousAddress({
-        to: before.email,
-        orgNumber: after.orgNumber,
-        fields: changes.map((change) => change.label),
-        changedAt
-      })
-    }
   } catch (error) {
-    console.error('[organization] change notice failed after the change was saved', {
-      organizationId: after.id,
-      error: error instanceof Error ? error.message : String(error)
+    failed('change notice to the admins')(error)
+    return // without the admin list, the previous address may be an admin's
+  }
+
+  // 2. The previous company address — chosen by an admin earlier, so
+  //    possibly a stranger: no typed text, and at most a few a day.
+  if (adminAddresses.has(before.email.toLowerCase())) return // told above
+  try {
+    if (!(await spendChangeNotice(after.id))) {
+      console.error('[organization] change notice budget spent for today — previous address not notified', {
+        organizationId: after.id,
+        fields: changes.map((change) => change.field)
+      })
+      captureException(new Error('Change notice budget spent; previous address not notified'), {
+        organizationId: after.id
+      })
+      return
+    }
+    await sendChangeNoticeToPreviousAddress({
+      to: before.email,
+      orgNumber: after.orgNumber,
+      fields: changes.map((change) => change.label),
+      changedAt
     })
-    captureException(error, { organizationId: after.id })
+  } catch (error) {
+    failed('change notice to the previous address')(error)
   }
 }

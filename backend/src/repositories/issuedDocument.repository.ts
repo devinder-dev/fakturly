@@ -2,8 +2,9 @@
 //
 // Two functions, a read and an insert, and that is all there will ever be:
 // IssuedDocument is append-only. No update, no delete — a test greps src/
-// to keep it so, and the database refuses UPDATE with a trigger. Both are
-// scoped by organization, like every tenant table's queries.
+// to keep it so, and the database refuses UPDATE, DELETE and TRUNCATE with
+// triggers (a delete only inside a declared wipe: the demo's nightly reset).
+// Both are scoped by organization, like every tenant table's queries.
 
 import { prisma } from '../lib/prisma.ts'
 
@@ -24,7 +25,8 @@ export async function findIssuedDocument(
 }
 
 /**
- * Stores a document unless one is already stored for the invoice.
+ * Stores a document unless one is already stored for the invoice. True when
+ * THIS call stored it, false when one was there already.
  *
  * `skipDuplicates` is Postgres's ON CONFLICT DO NOTHING on the unique
  * (invoiceId, organizationId): two first downloads at once both render,
@@ -37,9 +39,10 @@ export async function insertIssuedDocumentOnce(
   organizationId: string,
   invoiceId: string,
   document: StoredDocument
-): Promise<void> {
-  await prisma.issuedDocument.createMany({
+): Promise<boolean> {
+  const { count } = await prisma.issuedDocument.createMany({
     data: [{ organizationId, invoiceId, sha256: document.sha256, pdf: document.pdf }],
     skipDuplicates: true
   })
+  return count === 1
 }

@@ -113,14 +113,14 @@ export async function createClient(
     seller: await sellerOfActor(actor)
   })
 
-  if (told === 'invited') {
-    // Filed under NO organization, on purpose. The invite concerns the
-    // LOGIN, which belongs to none (ADR 56) — and filed under this
-    // organization, it would be the one row in this admin's audit trail that
-    // appears only when the address was brand new: the same "did they
-    // already exist?" leak the identical 201 exists to prevent.
-    await recordWhatWasSent(told, created.userId, created.email, actor, context)
-  }
+  // Whatever went out — an invite (INVITE_SENT) or "log in as usual"
+  // (LOGIN_REMINDER_SENT) — the operator's record of what we emailed is
+  // complete (round-7 security audit). Filed under NO organization, on
+  // purpose: the email concerns the LOGIN, which belongs to none (ADR 56) —
+  // and filed under this organization, the action would tell this admin
+  // whether the address was brand new: the "did they already exist?" leak
+  // the identical 201 exists to prevent.
+  await recordWhatWasSent(told, created.userId, created.email, actor, context)
 
   return { clientId: created.clientId, email: created.email, name: created.name }
 }

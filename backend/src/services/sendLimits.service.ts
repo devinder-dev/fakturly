@@ -66,6 +66,24 @@ export async function spend(
 const today = () => new Date().toISOString().slice(0, 10)
 const TWO_DAYS = 2 * 24 * 60 * 60
 
+/** Seconds until the next UTC midnight, when every daily budget resets. */
+export function secondsUntilTomorrow(now = new Date()): number {
+  const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)
+  return Math.max(1, Math.ceil((midnight - now.getTime()) / 1000))
+}
+
+/**
+ * Spends one from TODAY's budget. The day is in the key, so the budget
+ * resets at UTC midnight; the key itself lives two days so it outlasts the
+ * day whatever time it was first used. Retry-After is therefore the time to
+ * midnight — the key's own TTL (up to 48 h) would tell the seller to wait
+ * up to a day longer than it has to (security audit, round 7).
+ */
+async function spendToday(key: string, limit: number, message: string): Promise<void> {
+  const { count } = await countInWindow(key, TWO_DAYS)
+  if (count > limit) throw new RateLimitError(secondsUntilTomorrow(), message)
+}
+
 /**
  * Emails a seller can make us send to people it names, per day (audit M2,
  * round 7): an invite or "you are now a customer" from POST /clients, a
@@ -74,30 +92,66 @@ const TWO_DAYS = 2 * 24 * 60 * 60
  * business adds a handful of customers and chases a handful of invoices a
  * day.
  *
- * Not counted: the email that goes with sending an invoice. Each one issues
- * a numbered document in the seller's bookkeeping, to a customer already
- * counted when it was added — and month-end billing of a few hundred
- * customers is ordinary work this cap must not block.
+ * The email that goes with sending an invoice has budgets of its own,
+ * below: month-end billing of a few hundred customers is ordinary work this
+ * cap must not block.
  */
 export const CUSTOMER_EMAILS_PER_DAY = 200
 
 export async function spendCustomerEmail(organizationId: string): Promise<void> {
-  await spend(
+  await spendToday(
     `fakturly:org:customer-emails:${organizationId}:${today()}`,
     CUSTOMER_EMAILS_PER_DAY,
-    TWO_DAYS,
     'Dagens gräns för e-post till kunder är nådd. Försök igen i morgon.'
+  )
+}
+
+/**
+ * Invoice emails — each send of an invoice emails its customer (round-7
+ * security audit, M1). Uncounted, "create invoice, send, repeat" mailed one
+ * address as fast as the request limit allowed, from our domain, opening
+ * with a customer name the seller had typed. Two budgets, counted BEFORE
+ * the invoice is issued, so over either one nothing is issued:
+ *
+ * - per customer, 20 a day: invoicing per delivery is real, twenty
+ *   deliveries to one customer in a day is not — and a stranger's inbox
+ *   gets at most this many;
+ * - per organization, 1,000 a day: month-end billing of hundreds of
+ *   customers fits; a flood does not.
+ *
+ * The customer's cap is checked first, so a flood at one address does not
+ * use up the organization's budget for its real customers. The overdue
+ * notice the nightly job sends is not counted: one per invoice, ever, so
+ * it is bounded by these.
+ */
+export const INVOICE_EMAILS_PER_CUSTOMER_PER_DAY = 20
+export const INVOICE_EMAILS_PER_DAY = 1_000
+
+export async function spendInvoiceEmail(organizationId: string, clientId: string): Promise<void> {
+  const day = today()
+  await spendToday(
+    `fakturly:org:invoice-emails:${organizationId}:client:${clientId}:${day}`,
+    INVOICE_EMAILS_PER_CUSTOMER_PER_DAY,
+    'Dagens gräns för fakturor till den här kunden är nådd. Fakturan har inte skickats. Försök igen i morgon.'
+  )
+  await spendToday(
+    `fakturly:org:invoice-emails:${organizationId}:${day}`,
+    INVOICE_EMAILS_PER_DAY,
+    'Dagens gräns för skickade fakturor är nådd. Fakturan har inte skickats. Försök igen i morgon.'
   )
 }
 
 /**
  * Notices of a changed company email or bankgiro, per organization per day.
  *
- * Small, because the notice goes to the PREVIOUS company address, which an
- * admin chose earlier: change the address to a stranger's, change it again,
- * and the stranger gets a notice. Five a day is more than any real company
- * changes its details; beyond it, the change is still saved and audited —
- * only the email is skipped (and logged as an error).
+ * Only the notice to the PREVIOUS company address is counted: that address
+ * was chosen by an admin earlier — change it to a stranger's, change it
+ * again, and the stranger gets a notice. Admins' own notices are never
+ * skipped (their accounts are made by the operator, so they are no one's
+ * stranger — and a sixth bankgiro change must not go unnoticed). Five a day
+ * is more than any real company changes its details; beyond it, the change
+ * is still saved and audited, the previous address is not mailed, and that
+ * is logged as an error.
  */
 export const CHANGE_NOTICES_PER_DAY = 5
 
