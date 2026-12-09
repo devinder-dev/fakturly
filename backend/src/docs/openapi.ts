@@ -288,7 +288,7 @@ export const paths: Record<string, Record<string, unknown>> = {
       tags: ['Clients'], summary: 'Provision a client', ...admin,
       description: "Adds a customer to the caller's organization. A new address gets a login and a set-password invite; an address that already has a login (a customer of another seller) gets a customer record here and a notification. The 201 is identical either way, and carries no login id, so the response never reveals another organization's customers. There is no public registration. `role` and `organizationId` are never accepted from the body.",
       requestBody: { required: true, content: { 'application/json': { schema: fromZod(createClientSchema) } } },
-      responses: { ...admin.responses, 201: clientResponse, 409: errorResponse('This organization already has a customer with that email (message deliberately vague)') }
+      responses: { ...admin.responses, 201: clientResponse, 409: errorResponse('This organization already has a customer with that email (message deliberately vague)'), 429: errorResponse('Over the organization\'s 200 customer emails a day; nothing was created') }
     }
   },
   '/clients/me': {
@@ -301,8 +301,8 @@ export const paths: Record<string, Record<string, unknown>> = {
   '/clients/{id}/resend-invite': {
     post: {
       tags: ['Clients'], summary: "Send a customer's invite again", ...admin, parameters: [idParam],
-      description: "One of the caller's own customers. If its login never set a password, a fresh set-password invite (the previous link stops working); if it did, the \"you are a customer of <seller>, log in as usual\" email again — no link, no password change. The answer is the same 202 either way, so it never reveals whether the address is an active customer of another seller. At most 3 per customer per hour.",
-      responses: { ...admin.responses, 202: json({ type: 'object', properties: { status: { type: 'string', enum: ['accepted'] } } }), 404: errorResponse('Not found, or another organization\'s customer'), 429: errorResponse('Resent too often; see Retry-After') }
+      description: "One of the caller's own customers. If its login never set a password, a fresh set-password invite (the previous link stops working); if it did, the \"you are a customer of <seller>, log in as usual\" email again — no link, no password change. The answer is the same 202 either way, so it never reveals whether the address is an active customer of another seller. At most 3 per customer per hour, and it counts toward the organization's 200 customer emails a day.",
+      responses: { ...admin.responses, 202: json({ type: 'object', properties: { status: { type: 'string', enum: ['accepted'] } } }), 404: errorResponse('Not found, or another organization\'s customer'), 429: errorResponse('Resent too often, or the daily customer-email cap; see Retry-After') }
     }
   },
 
@@ -310,7 +310,7 @@ export const paths: Record<string, Record<string, unknown>> = {
     get: { tags: ['Organization'], summary: "The caller's own company details", ...admin, description: 'No id: the organization is the one in the caller\'s token.', responses: { ...admin.responses, 200: organizationResponse } },
     patch: {
       tags: ['Organization'], summary: "Edit the caller's own company details", ...admin,
-      description: 'Every field optional. `orgNumber` is refused (a different number is a different company). `vatNumber` must match the stored organisationsnummer; `null` removes it, as it does `bankgiro`. Line breaks and other control characters are refused. Changes reach drafts and invoices issued from now on — an issued invoice keeps the seller it was issued with. Audited as ORGANIZATION_UPDATED.',
+      description: 'Every field optional. `orgNumber` is refused (a different number is a different company). `vatNumber` must match the stored organisationsnummer; `null` removes it, as it does `bankgiro`. Line breaks and other control characters are refused. Changes reach drafts and invoices issued from now on — an issued invoice keeps the seller it was issued with. Audited as ORGANIZATION_UPDATED with each changed field; a change of name, email or bankgiro is also emailed to the PREVIOUS company address and every admin.',
       requestBody: { required: true, content: { 'application/json': { schema: fromZod(updateOrganizationSchema) } } },
       responses: { ...admin.responses, 200: organizationResponse, 400: errorResponse('Invalid field, orgNumber sent, or VAT number not matching') }
     }
@@ -368,7 +368,7 @@ export const paths: Record<string, Record<string, unknown>> = {
       { name: 'action', in: 'query', schema: { type: 'string' }, description: 'One of the closed set returned in `actions`' },
       { name: 'resourceId', in: 'query', schema: { type: 'string' } },
       { name: 'userId', in: 'query', schema: { type: 'string' } }
-    ], description: "Entries filed under the caller's organization, and only those — filters narrow within it. Events that belong to no organization (an invite, a failed login for an unknown address) are in no admin's view. Newest first. There is no endpoint that writes or deletes an entry.", responses: { ...admin.responses, 200: json({ type: 'object', properties: { entries: { type: 'array', items: { type: 'object' } }, pagination: { $ref: '#/components/schemas/Pagination' }, actions: { type: 'array', items: { type: 'string' } } } }) } }
+    ], description: "Entries filed under the caller's organization, and only those — filters narrow within it. Events that belong to no organization (an invite, a failed login for an unknown address) are in no admin's view. Newest first. An entry may carry `details` — for ORGANIZATION_UPDATED, each changed field from → to. There is no endpoint that writes or deletes an entry.", responses: { ...admin.responses, 200: json({ type: 'object', properties: { entries: { type: 'array', items: { type: 'object' } }, pagination: { $ref: '#/components/schemas/Pagination' }, actions: { type: 'array', items: { type: 'string' } } } }) } }
   },
 
   '/webhooks/stripe': {

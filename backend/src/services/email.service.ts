@@ -23,7 +23,15 @@ import type { EmailType } from '../generated/prisma/client.ts'
  */
 export type Seller = {
   name: string
+  /** Printed beside the name in every signature. A name is editable and
+   *  can imitate another company; the organisationsnummer cannot (ADR 56). */
+  orgNumber: string
   replyTo: string
+}
+
+/** The closing lines of every email a seller sends through us. */
+function signature(seller: Seller): string[] {
+  return ['Vänliga hälsningar,', seller.name, `Org.nr ${seller.orgNumber}`]
 }
 
 /**
@@ -32,10 +40,14 @@ export type Seller = {
  * organization's current address for replies.
  */
 export function sellerOf(
-  invoice: { sellerName: string | null },
-  organization: { name: string; email: string }
+  invoice: { sellerName: string | null; sellerOrgNumber: string | null },
+  organization: { name: string; orgNumber: string; email: string }
 ): Seller {
-  return { name: invoice.sellerName ?? organization.name, replyTo: organization.email }
+  return {
+    name: invoice.sellerName ?? organization.name,
+    orgNumber: invoice.sellerOrgNumber ?? organization.orgNumber,
+    replyTo: organization.email
+  }
 }
 
 type LoggedSend = {
@@ -114,7 +126,12 @@ export async function sendInviteEmail(params: {
     to: params.to,
     type: 'INVITE',
     userId: params.userId,
-    replyTo: params.seller.replyTo,
+    // NO Reply-To, deliberately. This email carries a live set-password
+    // link, and mail programs quote the original in a reply: a customer
+    // answering "who are you?" would hand the link to whoever reads the
+    // Reply-To address — an address the seller sets itself. A seller must
+    // never be able to obtain a credential for a login other sellers share
+    // (phase-4 audit, H1). The seller's contact goes in the text instead.
     subject: `${params.seller.name} har bjudit in dig till Fakturly — välj ditt lösenord`,
     text: [
       `Hej ${params.clientName},`,
@@ -126,6 +143,12 @@ export async function sendInviteEmail(params: {
       params.setPasswordUrl,
       '',
       `Länken fungerar till och med ${expires} och kan bara användas en gång.`,
+      '',
+      'Länken är personlig. Vidarebefordra inte det här mejlet och svara inte på',
+      'det — ett svar kan citera länken.',
+      '',
+      `Frågor om fakturorna? Kontakta ${params.seller.name} (org.nr ${params.seller.orgNumber})`,
+      `på ${params.seller.replyTo}.`,
       '',
       'Om du inte väntade dig det här mejlet kan du ignorera det.',
       '',
@@ -172,7 +195,7 @@ export async function sendCustomerAddedEmail(params: {
     text: [
       `Hej ${params.clientName},`,
       '',
-      `${organizationName} har lagt till dig som kund.`,
+      `${organizationName} (org.nr ${params.seller.orgNumber}) har lagt till dig som kund.`,
       ...where,
       '',
       'Om du inte känner igen avsändaren kan du ignorera det här mejlet.',
@@ -267,8 +290,7 @@ export async function sendReminderEmail(params: {
         : []),
       'Har du redan betalat kan du bortse från det här mejlet.',
       '',
-      'Vänliga hälsningar,',
-      params.seller.name
+      ...signature(params.seller)
     ].join('\n')
   })
 }
@@ -313,8 +335,7 @@ export async function sendOverdueNoticeEmail(params: {
       '',
       'Har du redan betalat, eller stämmer något inte, hör gärna av dig.',
       '',
-      'Vänliga hälsningar,',
-      params.seller.name
+      ...signature(params.seller)
     ].join('\n')
   })
 }
@@ -350,8 +371,7 @@ export async function sendPaymentConfirmationEmail(params: {
       '',
       'Fakturan är nu markerad som betald. Du behöver inte göra något mer.',
       '',
-      'Vänliga hälsningar,',
-      params.seller.name
+      ...signature(params.seller)
     ].join('\n')
   })
 }
@@ -383,8 +403,49 @@ export async function sendInvoiceEmail(params: {
       '',
       'Du kan se fakturan när du loggar in i Fakturly.',
       '',
+      ...signature(params.seller)
+    ].join('\n')
+  })
+}
+
+/**
+ * The company's name, email or bankgiro changed (phase-4 audit, M1).
+ *
+ * Sent to the PREVIOUS company address and to every admin. Whoever changed
+ * the details may be someone with a stolen session redirecting payments to
+ * their own bankgiro: the people who would notice are the ones who did NOT
+ * make the change, at the addresses that were true before it.
+ */
+export async function sendOrganizationChangedEmail(params: {
+  to: string
+  organizationName: string
+  orgNumber: string
+  changes: Array<{ label: string; from: string; to: string }>
+  changedAt: Date
+  userId?: string | undefined
+}): Promise<boolean> {
+  const when = params.changedAt.toLocaleString('sv-SE', { timeZone: 'Europe/Stockholm' })
+
+  return sendAndLog({
+    to: params.to,
+    type: 'ORGANIZATION_CHANGED',
+    userId: params.userId,
+    subject: `Företagsuppgifterna för ${params.organizationName} har ändrats`,
+    text: [
+      'Hej,',
+      '',
+      `Företagsuppgifterna för org.nr ${params.orgNumber} ändrades ${when}:`,
+      '',
+      ...params.changes.map((change) => `${change.label}: ${change.from} → ${change.to}`),
+      '',
+      'Ändringen gäller fakturor som skickas från och med nu. Redan skickade',
+      'fakturor behåller de uppgifter de skickades med.',
+      '',
+      'Var det inte ni? Logga in, ändra tillbaka uppgifterna och byt lösenord.',
+      'Ändringen finns i revisionsloggen med vem som gjorde den och när.',
+      '',
       'Vänliga hälsningar,',
-      params.seller.name
+      'Fakturly'
     ].join('\n')
   })
 }

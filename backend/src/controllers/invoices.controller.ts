@@ -31,7 +31,9 @@ export function toPublicInvoice(invoice: InvoiceRecord) {
     invoiceNumber: invoice.invoiceNumber,
     // Who issued it. A customer of two sellers sees both sellers' invoices
     // in one list, and "2026-0001" alone no longer says whose it is.
-    seller: { id: invoice.organization.id, name: invoice.organization.name },
+    // The name ON the invoice once issued — the one its PDF and emails show.
+    // After a rename, the portal must not disagree with the document.
+    seller: { id: invoice.organization.id, name: invoice.sellerName ?? invoice.organization.name },
     clientId: invoice.clientId,
     status: invoice.status,
     type: invoice.type,

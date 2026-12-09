@@ -1617,6 +1617,54 @@ cross-tenant test suite with a coverage guard (later).
   (`creditsInvoiceId, organizationId`) is in this migration
   (`20261209090000_invoice_seller_snapshot`), as round 6 asked.
 
+- **Security checkpoint (phase-4 audit: 0 critical, 1 high, 2 medium,
+  4 low), fixed before the phase closed:**
+  - *H1 — the invite's Reply-To could hand a seller a password link.* The
+    invite carries a live set-password link; mail programs quote it in a
+    reply; the Reply-To was the seller's own address. Seller B could add a
+    pending login another seller shares, resend, and wait for "vem är
+    ni?" — with the link quoted. Now the invite has NO Reply-To; the
+    seller's name, organisationsnummer and email are in the text, with
+    "do not forward or reply". Only emails without a credential get a
+    Reply-To.
+  - *M1 — a bankgiro could be switched and switched back with no trace of
+    what changed.* `ORGANIZATION_UPDATED` now records each changed field,
+    from → to, in a new `AuditLog.details` column (shown in the admin's
+    audit view). A change of name, email or bankgiro is emailed to the
+    PREVIOUS company address and every admin — the people who did not make
+    it. Deferred to wave 2: re-authentication (TOTP step-up) for those
+    fields, and a delay before a new bankgiro takes effect.
+  - *M2 — a tenant now edits the name its emails go out under, from our
+    domain.* Every email names the organisationsnummer beside the seller
+    (a name can imitate another company; the number cannot), the name
+    refuses invisible and direction-changing characters (L4: `\p{Cf}`,
+    `\p{Zl}`, `\p{Zp}` as well as `\p{Cc}`), and a seller can make us send
+    at most 200 customer emails a day (POST /clients and resend-invite,
+    counted before anything is created). **Open for the owner:** should a
+    name change need operator approval?
+  - *L1 — resend makes the timing difference repeatable.* A pending login
+    costs two database writes more than an activated one; resend gives 3
+    samples an hour per record instead of one. Accepted for now: a few
+    milliseconds under an email send's hundreds, and 3/hour. The fix the
+    audit proposes — queue the email and answer before branching — is
+    deferred to when customer emails move to the queue (wave 2).
+  - *L2 — another seller's resends void a pending invite.* As any invite
+    does (phase 2, accepted). With H1 fixed, the voiding link is no longer
+    a way to obtain the new one.
+  - *L3 — `INVITE_SENT` is recorded even when no link was issued.* Kept:
+    it was the owner's decision, and such rows are in no seller's view, so
+    a distinct action would hide nothing from sellers either. The operator
+    can tell when a credential was issued from `PasswordToken.createdAt`.
+    The row now carries the user agent too.
+  - *Info items done:* a trigger (`invoice_seller_frozen`) makes an issued
+    invoice's seller unchangeable in the database, not only absent from
+    the code's writes; the portal shows the seller's name as the invoice
+    does; the resend counter is a fixed window that refused tries do not
+    extend, its Retry-After is the real remaining time, and it fails closed.
+    *Left:* a seller that removes its VAT number can still issue invoices
+    with VAT (a mervärdesskattelagen question, not a security one — wave 3);
+    the demo seed's back-dating `transaction.updateMany` is phase 6's.
+
 **Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
 scoped is left printing another tenant's details. The release still waits
 for phases 5 (frontend: settings page, resend button) and 6 (two-org demo,

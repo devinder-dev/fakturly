@@ -6,6 +6,7 @@
 // that a row, once written, is permanent.
 
 import { prisma } from '../lib/prisma.ts'
+import type { Prisma } from '../generated/prisma/client.ts'
 
 export type AuditEntry = {
   /** Null when the acting user is unknown — e.g. a login for an email that does not exist. */
@@ -19,6 +20,8 @@ export type AuditEntry = {
   resourceId?: string | null | undefined
   ipAddress?: string | null | undefined
   userAgent?: string | null | undefined
+  /** What changed, where "something changed" is not evidence enough. */
+  details?: Prisma.InputJsonObject | undefined
 }
 
 /**
@@ -44,7 +47,8 @@ export async function createAuditEntry(entry: AuditEntry): Promise<void> {
       resource: entry.resource,
       resourceId: entry.resourceId ?? null,
       ipAddress: entry.ipAddress ?? null,
-      userAgent: entry.userAgent ?? null
+      userAgent: entry.userAgent ?? null,
+      ...(entry.details ? { details: entry.details } : {})
     }
   })
 }
@@ -118,6 +122,7 @@ export async function findAuditEntries(
         email: true,
         ipAddress: true,
         userAgent: true,
+        details: true,
         createdAt: true,
         user: { select: { email: true } }
       },
@@ -138,6 +143,7 @@ export async function findAuditEntries(
       email: row.email,
       ipAddress: row.ipAddress,
       userAgent: row.userAgent,
+      details: row.details,
       createdAt: row.createdAt
     })),
     total

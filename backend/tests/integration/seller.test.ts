@@ -21,6 +21,7 @@ import {
   uniqueSuffix,
   prisma
 } from '../helpers.ts'
+import { redis } from '../../src/lib/redis.ts'
 import * as mailer from '../../src/lib/mailer.ts'
 import type { EmailMessage } from '../../src/lib/mailer.ts'
 import { VatRate } from '../../src/lib/money.ts'
@@ -217,6 +218,14 @@ describe('/organization — the admin\'s own company', () => {
     expect(res.statusCode).toBe(400)
   })
 
+  test.each([
+    ['a right-to-left override', 'Faktura\u202EBA'],
+    ['a zero-width space', 'Faktura\u200B AB'],
+    ['a line separator', 'Faktura\u2028AB']
+  ])('the name refuses %s — it would make a name read as something it is not', async (_what, name) => {
+    expect((await asB()('PATCH', '/organization', { name })).statusCode).toBe(400)
+  })
+
   test('an empty PATCH is refused, not answered 200 for nothing', async () => {
     expect((await asB()('PATCH', '/organization', {})).statusCode).toBe(400)
   })
@@ -238,7 +247,7 @@ describe('/organization — the admin\'s own company', () => {
     expect(await prisma.organization.findUniqueOrThrow({ where: { id: orgA } })).toEqual(aBefore)
   })
 
-  test('the change is audited under the organization, against the admin', async () => {
+  test('the change is audited under the organization, against the admin — with what changed', async () => {
     const row = await prisma.auditLog.findFirst({
       where: { action: 'ORGANIZATION_UPDATED', organizationId: orgB },
       orderBy: { createdAt: 'desc' }
@@ -247,6 +256,54 @@ describe('/organization — the admin\'s own company', () => {
     expect(row!.resource).toBe('Organization')
     expect(row!.resourceId).toBe(orgB)
     expect(row!.userId).not.toBeNull()
+    // vatNumber was sent too, but null → null is no change, and is not listed.
+    expect(row!.details).toEqual({
+      changed: { address: { from: 'Testgatan 1, 111 11 Stockholm', to: 'Bgatan 2, 222 22 Malmö' } }
+    })
+  })
+
+  test('an address change notifies nobody; a bankgiro or email change notifies the OLD address and every admin', async () => {
+    const quiet = await capturingEmails(async () => {
+      expect((await asB()('PATCH', '/organization', { address: 'Bgatan 4, 222 22 Malmö' })).statusCode).toBe(200)
+    })
+    expect(quiet).toHaveLength(0)
+
+    const before = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    const loud = await capturingEmails(async () => {
+      const res = await asB()('PATCH', '/organization', { bankgiro: '5050-1055', email: `ny-${suffix}@b.example.se` })
+      expect(res.statusCode).toBe(200)
+    })
+    const to = loud.map((email) => email.to).sort()
+    expect(to).toEqual([before.email, `seller-b-${suffix}@fakturly.se`].sort())
+    expect(loud.every((email) => email.subject.includes(before.name))).toBe(true)
+    expect(loud[0]!.text).toContain('Bankgiro: (inget) → 5050-1055')
+    expect(loud[0]!.text).toContain(`E-post: ${before.email} → ny-${suffix}@b.example.se`)
+
+    const row = await prisma.auditLog.findFirst({
+      where: { action: 'ORGANIZATION_UPDATED', organizationId: orgB },
+      orderBy: { createdAt: 'desc' }
+    })
+    expect(row!.details).toEqual({
+      changed: {
+        email: { from: before.email, to: `ny-${suffix}@b.example.se` },
+        bankgiro: { from: null, to: '5050-1055' }
+      }
+    })
+  })
+
+  test('🔑 a bankgiro change ALONE notifies — it is the change that redirects payments', async () => {
+    const before = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    const emails = await capturingEmails(async () => {
+      expect((await asB()('PATCH', '/organization', { bankgiro: '123-4567' })).statusCode).toBe(200)
+    })
+    expect(emails.map((email) => email.to)).toContain(before.email)
+    expect(emails[0]!.text).toContain('Bankgiro: 5050-1055 → 123-4567')
+  })
+
+  test('the admin sees what changed in their own audit view', async () => {
+    const res = await asB()('GET', '/audit-log?action=ORGANIZATION_UPDATED')
+    expect(res.statusCode).toBe(200)
+    expect(res.json().entries[0].details.changed.bankgiro).toEqual({ from: '5050-1055', to: '123-4567' })
   })
 })
 
@@ -280,6 +337,18 @@ describe('🔑 after a PATCH, a sent invoice keeps its seller; a draft shows the
   test('…and so does the draft once it is sent — frozen at the moment of sending', async () => {
     await asA()('POST', `/invoices/${draft}/send`)
     expect((await prisma.invoice.findUniqueOrThrow({ where: { id: draft } })).sellerName).toBe(NEW_NAME)
+  })
+
+  test('🗄️ the database refuses to change the seller of an issued invoice', async () => {
+    await expect(
+      (async () => prisma.invoice.update({ where: { id: sent }, data: { sellerName: NEW_NAME } }))()
+    ).rejects.toThrow('cannot change')
+    expect((await prisma.invoice.findUniqueOrThrow({ where: { id: sent } })).sellerName).toBe(OLD_NAME)
+  })
+
+  test('the portal names the seller as the invoice does, not as the company is called today', async () => {
+    const res = await authed(app, customerToken)('GET', `/invoices/${sent}`)
+    expect(res.json().invoice.seller).toEqual({ id: orgA, name: OLD_NAME })
   })
 
   test('the customer downloading it sees the same seller as the admin', async () => {
@@ -361,7 +430,36 @@ describe('emails speak for the seller', () => {
     })
     expect(emails).toHaveLength(1)
     expect(emails[0]!.subject).toContain(`${organization.name} har bjudit in dig`)
-    expect(emails[0]!.replyTo).toBe(organization.email)
+    // 🔑 No Reply-To on the one email that carries a password link: a reply
+    // quoting it would hand the link to the seller (audit H1). The seller's
+    // contact is in the text instead.
+    expect(emails[0]!.replyTo).toBeUndefined()
+    expect(emails[0]!.text).toContain('/set-password#token=')
+    expect(emails[0]!.text).toContain(organization.email)
+    expect(emails[0]!.text).toContain(`org.nr ${organization.orgNumber}`)
+  })
+
+  test('every invoice email is signed with the organisationsnummer beside the name', async () => {
+    const draft = await draftFor(asB, clientOfB)
+    const organization = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    const emails = await capturingEmails(async () => {
+      await asB()('POST', `/invoices/${draft}/send`)
+    })
+    expect(emails[0]!.text).toContain(`Org.nr ${organization.orgNumber}`)
+  })
+
+  test('🔑 a seller can make us send at most 200 customer emails a day — over it, nothing is created', async () => {
+    const day = new Date().toISOString().slice(0, 10)
+    await redis.set(`fakturly:org:customer-emails:${orgB}:${day}`, '200', 'EX', 60)
+    const email = `over-${suffix}@kund.se`
+
+    const added = await asB()('POST', '/clients', { email, name: 'För många' })
+    expect(added.statusCode).toBe(429)
+    expect(await prisma.user.findUnique({ where: { email } })).toBeNull()
+    expect((await asB()('POST', `/clients/${clientOfB}/resend-invite`)).statusCode).toBe(429)
+    // Another seller's day is its own.
+    expect((await asA()('POST', `/clients/${clientOfA}/resend-invite`)).statusCode).toBe(202)
+    await clearRateLimits()
   })
 })
 
@@ -443,6 +541,10 @@ describe('POST /clients/{id}/resend-invite — one answer for every login', () =
     }
     const fourth = await asB()('POST', `/clients/${activatedClient}/resend-invite`)
     expect(fourth.statusCode).toBe(429)
+    // The window's real remaining time, and a refused try does not extend it.
+    const retryAfter = Number(fourth.headers['retry-after'])
+    expect(retryAfter).toBeGreaterThan(0)
+    expect(retryAfter).toBeLessThanOrEqual(3600)
     // Another customer of the same seller is not held up by it.
     expect((await asB()('POST', `/clients/${pendingClient}/resend-invite`)).statusCode).toBe(202)
   })

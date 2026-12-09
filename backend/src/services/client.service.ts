@@ -67,6 +67,8 @@ export async function createClient(
   // 256 bits from a CSPRNG, hashed with the same Argon2id parameters as any
   // real password — so every row in the table is uniform, with no "is this a
   // placeholder?" branch anywhere else in the system.
+  // Counted BEFORE anything is created: over the cap, nothing happens.
+  await spendCustomerEmail(actor.organizationId)
   const passwordHash = await hashPassword(generateTemporaryPassword())
 
   // The customer joins the ADMIN's organization, which comes from the
@@ -127,7 +129,7 @@ export async function createClient(
 async function sellerOfActor(actor: Actor): Promise<Seller> {
   const organization = await organizationRepository.findOrganizationById(actor.organizationId)
   if (!organization) throw new NotFoundError('Organisationen')
-  return { name: organization.name, replyTo: organization.email }
+  return { name: organization.name, orgNumber: organization.orgNumber, replyTo: organization.email }
 }
 
 /**
@@ -192,8 +194,44 @@ async function recordInviteSent(
     organizationId: null,
     resourceId: userId,
     email,
-    ipAddress: context.ip
+    ipAddress: context.ip,
+    userAgent: context.userAgent
   })
+}
+
+/**
+ * A fixed-window counter in Redis: the first hit starts the window, later
+ * hits do not extend it (a client that retries automatically is not locked
+ * out for ever). Throws 429 with the window's REAL remaining time.
+ *
+ * Fails closed: if Redis answers something that is not a count, the request
+ * is refused rather than waved through uncounted.
+ */
+async function spend(key: string, limit: number, windowSeconds: number): Promise<void> {
+  const count = await redis.incr(key)
+  if (!Number.isInteger(count) || count < 1) throw new Error(`Rate counter ${key} returned ${count}`)
+  if (count === 1) await redis.expire(key, windowSeconds)
+  if (count > limit) {
+    const ttl = await redis.ttl(key)
+    throw new RateLimitError(ttl > 0 ? ttl : windowSeconds)
+  }
+}
+
+/**
+ * Emails a seller can make us send to people it names, per day (audit M2).
+ *
+ * Every customer email goes out from Fakturly's verified domain, under a
+ * name the seller sets itself. A seller turned phisher — or an admin
+ * session in the wrong hands — could otherwise use POST /clients and
+ * resend-invite to mail thousands of strangers as us, and the provider
+ * would suspend the account for EVERY tenant. Generous for real work: a
+ * small business adds a handful of customers a day.
+ */
+const CUSTOMER_EMAILS_PER_DAY = 200
+
+async function spendCustomerEmail(organizationId: string): Promise<void> {
+  const day = new Date().toISOString().slice(0, 10)
+  await spend(`fakturly:org:customer-emails:${organizationId}:${day}`, CUSTOMER_EMAILS_PER_DAY, 2 * 24 * 60 * 60)
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -227,10 +265,8 @@ export async function resendInvite(
   const customer = await clientRepository.findClientLogin(actor.organizationId, clientId)
   if (!customer) throw new NotFoundError('Kunden')
 
-  const key = `fakturly:invite:resend:${customer.clientId}`
-  const results = await redis.multi().incr(key).expire(key, RESEND_WINDOW_SECONDS).exec()
-  const attempts = Number(results?.[0]?.[1] ?? 0)
-  if (attempts > RESEND_LIMIT) throw new RateLimitError(RESEND_WINDOW_SECONDS)
+  await spend(`fakturly:invite:resend:${customer.clientId}`, RESEND_LIMIT, RESEND_WINDOW_SECONDS)
+  await spendCustomerEmail(actor.organizationId)
 
   await tellTheCustomer({
     login: customer.login,

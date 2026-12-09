@@ -110,7 +110,7 @@ export function registeredRoutes(app: FastifyInstance): Set<string> {
  * and disappears when you run the file alone.
  */
 export async function clearRateLimits(): Promise<void> {
-  for (const pattern of ['fakturly:rl:*', 'fakturly:login:fail:*', 'fakturly:invite:resend:*']) {
+  for (const pattern of ['fakturly:rl:*', 'fakturly:login:fail:*', 'fakturly:invite:resend:*', 'fakturly:org:customer-emails:*']) {
     const keys = await redis.keys(pattern)
     if (keys.length > 0) await redis.del(...keys)
   }

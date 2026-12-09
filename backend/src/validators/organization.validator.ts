@@ -40,7 +40,15 @@ const requiredText = (missing: string, wrongType: string) => ({
  * inside a field starts a record of its own. lib/sie.ts neutralises them as
  * well — this refuses them at the door, where the admin can still fix them.
  */
-const CONTROL_CHARACTER = /\p{Cc}/u
+//
+// Not only control characters (\p{Cc}): also format characters (\p{Cf} —
+// a right-to-left override (U+202E) makes the text after it display
+// backwards, so a name can read as something it is not;
+// zero-width spaces that make two names look identical) and the Unicode line
+// and paragraph separators (\p{Zl}, \p{Zp}), which some programs break
+// lines on. A company name is printed in email subjects and on invoices,
+// where a name that reads differently from what it is, is a phishing tool.
+const CONTROL_CHARACTER = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 const isSingleLine = (text: string) => !CONTROL_CHARACTER.test(text)
 
 /**

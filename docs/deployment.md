@@ -114,11 +114,12 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries five migrations, applied on boot in order:
+The release carries six migrations, applied on boot in order:
 `20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
 `20261015092148_password_set_at`,
-`20261208140000_credit_note_same_organization` and
-`20261209090000_invoice_seller_snapshot`. **The previous release cannot
+`20261208140000_credit_note_same_organization`,
+`20261209090000_invoice_seller_snapshot` and
+`20261209120000_seller_safeguards`. **The previous release cannot
 write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
@@ -235,6 +236,17 @@ current for every invoice).
   dropping them throws away the frozen sellers, which a later re-run of the
   backfill would recreate from the *current* organization — i.e. wrongly,
   for any organization renamed in between. Prefer leaving them.
+
+**`20261209120000_seller_safeguards`** adds `AuditLog.details` (nullable
+JSON), the email type `ORGANIZATION_CHANGED`, and a trigger
+(`invoice_seller_frozen`) that refuses any change to the seller of an
+issued invoice. No data changes, no long lock (the column is nullable with
+no default). The function is created with `SET search_path = ''` and
+`EXECUTE` revoked from `PUBLIC`, so Supabase's linter has nothing to flag.
+Rolling back: `DROP TRIGGER "invoice_seller_frozen" ON "Invoice"; DROP
+FUNCTION "invoice_seller_frozen"();` in a new migration. The column and the
+enum value are harmless to the previous release, which never reads them;
+Postgres cannot remove an enum value anyway.
 
 ## 3. Frontend — Vercel
 

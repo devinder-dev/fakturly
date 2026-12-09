@@ -382,6 +382,10 @@ enum EmailType {
   /// A seller added an EXISTING login as its customer. Not an invite: the
   /// person already has a password, so there is nothing to set.
   CUSTOMER_ADDED
+  /// The company's name, email or bankgiro changed. Sent to the PREVIOUS
+  /// address and every admin, so a hijacked session cannot redirect
+  /// payments unnoticed.
+  ORGANIZATION_CHANGED
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -494,6 +498,10 @@ model AuditLog {
   resourceId String? // vilken specifik rad som påverkades
   ipAddress  String? // varifrån requesten kom
   userAgent  String? // vilken webbläsare/klient
+  /// What changed, for the events where "something changed" is not enough
+  /// evidence: ORGANIZATION_UPDATED records each changed field, from → to.
+  /// Company data only — never a password, a token or a personnummer.
+  details    Json?
   createdAt  DateTime @default(now())
 
   // Index = uppslagstabeller som gör sökningar snabba.

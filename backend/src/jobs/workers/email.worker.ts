@@ -28,10 +28,11 @@ export async function processEmailJob(job: Job<EmailJobData>) {
       currency: true,
       dueDate: true,
       sellerName: true,
+      sellerOrgNumber: true,
       client: { select: { name: true, email: true } },
       // The invoice's own seller — the job is cross-tenant, so this is how a
       // reminder for seller B's invoice is signed B and answered to B.
-      organization: { select: { name: true, email: true } }
+      organization: { select: { name: true, orgNumber: true, email: true } }
     }
   })
 

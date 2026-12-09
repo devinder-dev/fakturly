@@ -68,9 +68,10 @@ export async function createOrganization(
 }
 
 /**
- * An organization by id. For an admin, the id comes from their verified
- * token, so this is always the caller's OWN organization — never one the
- * request names.
+ * An organization by id — never one a request names. Callers pass either
+ * the admin's organization from the verified token, or the organizationId
+ * of a row already loaded through an ownership check (an invoice being
+ * rendered or emailed, whose seller this is).
  */
 export async function findOrganizationById(id: string): Promise<OrganizationRecord | null> {
   return prisma.organization.findUnique({ where: { id }, select: organizationSelect })

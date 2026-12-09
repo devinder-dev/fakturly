@@ -102,3 +102,14 @@ export async function updatePasswordHash(
     data: { password: passwordHash }
   })
 }
+
+/** The admins of one organization, for notices about the organization. */
+export async function findAdminsOfOrganization(
+  organizationId: string
+): Promise<Array<{ id: string; email: string }>> {
+  return prisma.user.findMany({
+    where: { organizationId, role: 'ADMIN' },
+    select: { id: true, email: true },
+    orderBy: { createdAt: 'asc' }
+  })
+}
