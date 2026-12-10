@@ -126,7 +126,11 @@ const components = {
         email: { type: 'string' },
         phone: { type: 'string', nullable: true },
         address: { type: 'string', nullable: true },
-        createdAt: { type: 'string', format: 'date-time' }
+        createdAt: { type: 'string', format: 'date-time' },
+        inviteAccepted: {
+          type: 'boolean',
+          description: "Only for an ADMIN (the list, GET and PATCH): whether the person has signed in since this organization added them — the clients page's \"inbjudan ej accepterad\". Per customer record, never the login's history with other sellers. Absent from POST's 201, from a customer's own view and from GET /clients/me."
+        }
       }
     },
     LedgerRow: {

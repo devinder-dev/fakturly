@@ -1946,10 +1946,63 @@ cross-tenant test suite with a coverage guard (later).
     download archives it from the same frozen data, and the witness check
     above covers the audit row.
 
+**Phase 5 — the frontend (built 2026-12-10):**
+
+- **"Företagsinställningar"** (`/settings`, admin only). Name and
+  organisationsnummer are shown, not edited ("Kontakta Fakturly för att
+  ändra företagsnamnet"). The form sends only the fields the admin changed —
+  a PATCH, not a PUT — so an unchanged bankgiro never sets off the change
+  notice; an emptied VAT number or bankgiro goes as `null`. The API's
+  Swedish messages are shown as they come: a field's under that field
+  (the bankgiro's check digit), anything else whole (403, 429, an unknown
+  field). The page does not validate on its own — one rule, the API's.
+- **Read-only in the demo**, from the same signal the login page already
+  uses: `GET /demo` exists only under DEMO_MODE. While that answer is
+  pending the form is disabled too; if the look-up fails outright the form
+  stays editable and the API's 403 is the guard. No new flag to keep in
+  sync. The sidebar's "Demodata. Återställs varje natt" is now shown only
+  in the demo — with real tenants, a real admin must never read that.
+- **The organization's name in the sidebar**, from `GET /organization`,
+  one cached query shared with the settings page and the new-invoice form
+  (a save updates all three).
+- **"Inbjudan ej accepterad" and "Skicka inbjudan igen"**, per customer
+  record, as phase 4 required. New column `Client.firstSignInAt` (migration
+  `20261211110000_client_first_sign_in`): `login()` sets it on every
+  record of that login that has none yet. A record a seller adds later
+  starts empty whatever the login has done before, so seller B sees "ej
+  accepterad" for another seller's active customer exactly as for an
+  address nobody has used. Admins get a boolean `inviteAccepted`, not the
+  date; it is absent from the 201, from a customer's own view and from
+  `/clients/me`. Backfilled from the audit log (the first `LOGIN_SUCCESS`
+  at or after the record was created). The demo's showcase customer is
+  seeded as signed in.
+  - *Decided:* a **sign-in** counts, a token refresh does not — the marker
+    says "has signed in since this seller added them". Someone with a
+    30-day session who never signs in again keeps the marker; the resend
+    then sends "log in as usual", which is harmless. Counting refreshes
+    would put a write on every refresh and flip B's marker within minutes
+    for a person already active elsewhere — a clearer signal of the very
+    thing the per-record rule hides.
+  - *Never fails a login:* a failed marker write is logged and sent to
+    Sentry; the person has proved who they are, and the next sign-in sets
+    it.
+- **The status beside every invoice PDF.** The archived PDF shows the
+  invoice as it was sent — no "Betald", no fees, no credit note. Next to
+  the PDF button (one page, both roles) the current status is written out:
+  "Betald 2026-11-20", "Krediterad (2026-0009) – inget att betala", "Att
+  betala 1 250,00 SEK senast …", "Förfallen – att betala nu 1 322,00 SEK"
+  with a warning when interest or fees were added after sending. The
+  button's `aria-describedby` points at it, so a screen reader hears the
+  status before the file opens. Amounts are the API's formatted strings;
+  the frontend does no money arithmetic.
+- **The new-invoice form's default due date** is today plus the company's
+  payment terms (30 until they load), in the admin's own time zone — the
+  old default used UTC and came out a day short between midnight and
+  01:00/02:00 Swedish time. A date the admin picks stays theirs.
+
 **Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
 scoped is left printing another tenant's details. The release still waits
-for phases 5 (frontend: settings page, resend button) and 6 (two-org demo,
-wipe guard). No deploy between phases.
+for phase 6 (two-org demo, wipe guard). No deploy between phases.
 
 **Checklist for every future tenant table** (each one, every time):
 `organizationId` NOT NULL · composite foreign key to its tenant parent ·

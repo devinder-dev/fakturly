@@ -13,6 +13,7 @@ import { ReportsPage } from './pages/admin/ReportsPage.tsx'
 import { AuditLogPage } from './pages/admin/AuditLogPage.tsx'
 import { AdminInvoicesPage } from './pages/admin/AdminInvoicesPage.tsx'
 import { NewInvoicePage } from './pages/admin/NewInvoicePage.tsx'
+import { SettingsPage } from './pages/admin/SettingsPage.tsx'
 import { InvoiceDetailPage } from './pages/InvoiceDetailPage.tsx'
 import { ClientInvoicesPage } from './pages/client/ClientInvoicesPage.tsx'
 
@@ -80,6 +81,14 @@ export function App() {
           element={
             <RequireAuth role="ADMIN">
               <AuditLogPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/settings"
+          element={
+            <RequireAuth role="ADMIN">
+              <SettingsPage />
             </RequireAuth>
           }
         />

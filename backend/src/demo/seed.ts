@@ -252,6 +252,8 @@ export async function resetDemoData(now: Date = new Date()): Promise<DemoSummary
     // nobody knows — pending, exactly like a real unanswered invite.
     if (client.password) {
       await prisma.user.update({ where: { id: created.userId }, data: { passwordSetAt: now } })
+      // …and has signed in, so the clients page shows its invite accepted.
+      await clientRepository.markSignedIn(created.userId, now)
     }
     clientIds.push(created.clientId)
   }

@@ -28,6 +28,8 @@ import {
 } from './token.service.ts'
 import * as userRepository from '../repositories/user.repository.ts'
 import * as refreshTokenRepository from '../repositories/refreshToken.repository.ts'
+import * as clientRepository from '../repositories/client.repository.ts'
+import { captureException } from '../lib/sentry.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
 import { redeemPasswordToken } from './passwordToken.service.ts'
 import { InvalidCredentialsError, UnauthenticatedError } from '../lib/errors.ts'
@@ -212,6 +214,21 @@ export async function login(
   }
 
   const result = await issueTokenPair(user, createTokenFamilyId(), context)
+
+  // The sellers' "inbjudan ej accepterad" goes away here, per customer
+  // record (ADR 56, phase 5). A sign-in, not a refresh: the marker means
+  // "has signed in since this seller added them". Never fails the login —
+  // the person proved who they are; a missed marker only leaves a resend
+  // button showing, and the next sign-in sets it.
+  try {
+    await clientRepository.markSignedIn(user.id, new Date())
+  } catch (error) {
+    console.error('[auth] could not mark customer records as signed in', {
+      userId: user.id,
+      error: error instanceof Error ? error.message : String(error)
+    })
+    captureException(error, { userId: user.id })
+  }
 
   await record({
     action: AuditAction.LOGIN_SUCCESS,

@@ -114,7 +114,7 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries eleven migrations, applied on boot in order:
+The release carries twelve migrations, applied on boot in order:
 `20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
 `20261015092148_password_set_at`,
 `20261208140000_credit_note_same_organization`,
@@ -123,8 +123,9 @@ The release carries eleven migrations, applied on boot in order:
 `20261210090000_issued_invoice_never_draft_again`,
 `20261210100000_issued_documents`,
 `20261210110000_issued_documents_guarded`,
-`20261211090000_invoice_items_frozen` and
-`20261211100000_audit_resource_index`. **The previous release cannot
+`20261211090000_invoice_items_frozen`,
+`20261211100000_audit_resource_index` and
+`20261211110000_client_first_sign_in`. **The previous release cannot
 write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
@@ -363,6 +364,16 @@ same name, then mark the migration applied
 (`prisma migrate resolve --applied 20261211100000_audit_resource_index`) —
 otherwise its own `CREATE INDEX` finds the index there and fails the boot.
 Harmless to older code; a rollback leaves it.
+
+**`20261211110000_client_first_sign_in`** (phase 5) adds the nullable
+`Client.firstSignInAt` and backfills it from the audit log: the first
+`LOGIN_SUCCESS` of each record's login at or after the record was created.
+One `UPDATE` over every customer record, with a subquery on the
+`AuditLog(userId, createdAt)` index — milliseconds at demo size. Older code
+neither reads nor writes the column; a code-only rollback leaves it, and
+customers who sign in meanwhile are simply not marked until the release
+returns (their records then show "inbjudan ej accepterad" until the next
+sign-in).
 
 ## 3. Frontend — Vercel
 

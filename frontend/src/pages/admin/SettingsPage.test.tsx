@@ -1,0 +1,165 @@
+// SettingsPage.test.tsx — "Företagsinställningar", against a faked API.
+//
+// fetch is faked; the page, api.ts and React Query are real. useAuth is
+// replaced by an admin, because the page is only reachable by one and the
+// sign-in flow has tests of its own (LoginPage.test.tsx).
+
+import { describe, test, expect, vi, beforeEach } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { SettingsPage, changesBetween } from './SettingsPage.tsx'
+import type { Organization } from '../../lib/types.ts'
+
+vi.mock('../../lib/auth.tsx', () => ({
+  useAuth: () => ({ user: { id: 'admin-1', email: 'admin@foretaget.se', role: 'ADMIN' } })
+}))
+
+const ORGANIZATION: Organization = {
+  id: 'org-1',
+  name: 'Företaget AB',
+  orgNumber: '559123-4561',
+  vatNumber: 'SE559123456101',
+  address: 'Storgatan 1, 111 22 Stockholm',
+  email: 'faktura@foretaget.se',
+  bankgiro: '5050-1055',
+  fSkatt: true,
+  paymentTermsDays: 30,
+  updatedAt: '2026-12-01T10:00:00.000Z'
+}
+
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+const apiError = (status: number, code: string, message: string, details?: unknown) =>
+  json(status, { error: { code, message, requestId: 'req-1', ...(details ? { details } : {}) } })
+
+type Patch = (body: Record<string, unknown>) => Response
+
+/** Fakes the three calls the page makes. `demo` decides what /demo answers. */
+function renderSettings({ demo = false, patch }: { demo?: boolean; patch?: Patch } = {}) {
+  const patches: Array<Record<string, unknown>> = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/demo')) {
+        return demo
+          ? json(200, { accounts: [], resetsNightly: true })
+          : apiError(404, 'NOT_FOUND', 'Hittades inte')
+      }
+      if (url.endsWith('/organization') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        patches.push(body)
+        return patch ? patch(body) : json(200, { organization: { ...ORGANIZATION, ...body, updatedAt: 'later' } })
+      }
+      if (url.endsWith('/organization')) return json(200, { organization: ORGANIZATION })
+      throw new Error(`unexpected request ${url}`)
+    })
+  )
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <SettingsPage />
+    </QueryClientProvider>
+  )
+  return patches
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('SettingsPage', () => {
+  test('name and organisationsnummer are shown, not editable — with who to ask', async () => {
+    renderSettings()
+    expect(await screen.findByText('Företaget AB')).toBeInTheDocument()
+    expect(screen.getByText('559123-4561')).toBeInTheDocument()
+    expect(screen.getByText('Kontakta Fakturly för att ändra företagsnamnet.')).toBeInTheDocument()
+    // No input for either: the API refuses both, so the page offers neither.
+    expect(screen.queryByDisplayValue('Företaget AB')).not.toBeInTheDocument()
+    expect(screen.queryByDisplayValue('559123-4561')).not.toBeInTheDocument()
+  })
+
+  test('saves only what changed — an emptied bankgiro as null — and confirms', async () => {
+    const patches = renderSettings()
+    const bankgiro = await screen.findByLabelText('Bankgiro')
+    await waitFor(() => expect(bankgiro).toBeEnabled())
+
+    // Nothing changed yet: nothing to save.
+    expect(screen.getByRole('button', { name: 'Spara ändringar' })).toBeDisabled()
+
+    await userEvent.clear(bankgiro)
+    await userEvent.clear(screen.getByLabelText('Betalningsvillkor (dagar)'))
+    await userEvent.type(screen.getByLabelText('Betalningsvillkor (dagar)'), '15')
+    await userEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }))
+
+    await waitFor(() => expect(patches).toEqual([{ bankgiro: null, paymentTermsDays: 15 }]))
+    expect(await screen.findByText('Sparat.')).toBeInTheDocument()
+  })
+
+  test('a wrong bankgiro check digit: the API\'s Swedish message, under the bankgiro field', async () => {
+    const message = 'Ogiltigt bankgironummer — kontrollsiffran stämmer inte'
+    renderSettings({
+      patch: () => apiError(400, 'VALIDATION_ERROR', 'Ogiltiga uppgifter', [{ field: 'bankgiro', message }])
+    })
+    const bankgiro = await screen.findByLabelText('Bankgiro')
+    await waitFor(() => expect(bankgiro).toBeEnabled())
+    await userEvent.clear(bankgiro)
+    await userEvent.type(bankgiro, '5050-1056')
+    await userEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }))
+
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(bankgiro).toHaveAttribute('aria-invalid', 'true')
+    expect(bankgiro).toHaveAccessibleDescription(message)
+  })
+
+  test.each([
+    [400, 'VALIDATION_ERROR', 'Okänt fält — bara adress, e-post, momsregistreringsnummer, bankgiro, F-skatt och betalningsvillkor kan ändras'],
+    [403, 'FORBIDDEN', 'Företagsuppgifterna kan inte ändras i demon'],
+    [429, 'RATE_LIMITED', 'För många förfrågningar. Försök igen om en stund.']
+  ])('a %i with no field of its own is shown as the API wrote it', async (status, code, message) => {
+    renderSettings({ patch: () => apiError(status, code, message) })
+    const email = await screen.findByLabelText('E-post')
+    await waitFor(() => expect(email).toBeEnabled())
+    await userEvent.type(email, 'x')
+    await userEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
+  })
+
+  test('🔒 in the demo the whole page is read-only, says why, and never sends a PATCH', async () => {
+    const patches = renderSettings({ demo: true })
+    expect(await screen.findByText(/I demon kan företagsuppgifterna inte ändras/)).toBeInTheDocument()
+
+    for (const label of ['Adress', 'E-post', 'Momsregistreringsnummer', 'Bankgiro', 'Betalningsvillkor (dagar)']) {
+      expect(screen.getByLabelText(label)).toBeDisabled()
+    }
+    expect(screen.getByLabelText('Godkänd för F-skatt')).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Spara ändringar' })).toBeDisabled()
+    expect(patches).toEqual([])
+  })
+})
+
+describe('changesBetween', () => {
+  const draft = {
+    address: ORGANIZATION.address,
+    email: ORGANIZATION.email,
+    vatNumber: ORGANIZATION.vatNumber ?? '',
+    bankgiro: ORGANIZATION.bankgiro ?? '',
+    fSkatt: ORGANIZATION.fSkatt,
+    paymentTermsDays: String(ORGANIZATION.paymentTermsDays)
+  }
+
+  test('nothing typed, nothing sent — an unchanged bankgiro must not trigger the change notice', () => {
+    expect(changesBetween(ORGANIZATION, draft)).toEqual({})
+  })
+
+  test('payment terms that are not a whole number go as typed, for the API to answer in Swedish', () => {
+    expect(changesBetween(ORGANIZATION, { ...draft, paymentTermsDays: '14,5' })).toEqual({ paymentTermsDays: '14,5' })
+  })
+
+  test('an emptied VAT number means "not VAT-registered": null', () => {
+    expect(changesBetween(ORGANIZATION, { ...draft, vatNumber: '  ' })).toEqual({ vatNumber: null })
+  })
+})

@@ -12,6 +12,7 @@ import { useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import { api, ApiError } from '../../lib/api.ts'
+import { useOrganization } from '../../lib/organization.ts'
 import type { ClientListResponse, Invoice } from '../../lib/types.ts'
 import {
   Button,
@@ -66,7 +67,12 @@ export function NewInvoicePage() {
   const navigate = useNavigate()
 
   const [clientId, setClientId] = useState('')
-  const [dueDate, setDueDate] = useState(defaultDueDate())
+  // null = "the default", which follows the company's payment terms once
+  // they have loaded; a date the admin picked is theirs and stays.
+  const [pickedDueDate, setDueDate] = useState<string | null>(null)
+  const organization = useOrganization()
+  const termsDays = organization.data?.paymentTermsDays ?? 30
+  const dueDate = pickedDueDate ?? defaultDueDate(termsDays)
   const [lines, setLines] = useState<LineDraft[]>([emptyLine()])
 
   const clients = useQuery({
@@ -149,6 +155,11 @@ export function NewInvoicePage() {
               required
               value={dueDate}
               onChange={(event) => setDueDate(event.target.value)}
+              hint={
+                pickedDueDate === null
+                  ? `Förvalt: ${termsDays} dagar, enligt betalningsvillkoret i företagsinställningarna.`
+                  : undefined
+              }
             />
           </div>
         </Card>
@@ -288,9 +299,15 @@ export function NewInvoicePage() {
   )
 }
 
-/** 30 days out, the common Swedish default. */
-function defaultDueDate(): string {
-  const date = new Date()
-  date.setDate(date.getDate() + 30)
-  return date.toISOString().slice(0, 10)
+/**
+ * Today plus the company's payment terms (30 days until they load — the
+ * common Swedish default), as YYYY-MM-DD in the admin's own time zone.
+ * Not toISOString(): that is UTC, and in Sweden between midnight and 01:00
+ * (02:00 in summer) it is still yesterday there — the default came out a
+ * day short.
+ */
+export function defaultDueDate(termsDays: number, today = new Date()): string {
+  const date = new Date(today)
+  date.setDate(date.getDate() + termsDays)
+  return date.toLocaleDateString('sv-SE')
 }

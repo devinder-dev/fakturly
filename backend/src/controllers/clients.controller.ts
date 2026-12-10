@@ -32,6 +32,17 @@ function toPublicClient(client: ClientRecord) {
   }
 }
 
+/**
+ * A client as its seller's admins see it: the public shape, plus whether
+ * the person has signed in since this seller added them ("inbjudan ej
+ * accepterad" on the clients page). A boolean, not the date — the admin
+ * needs to know whether to resend, not when someone logged in. Per record:
+ * it never says anything about the login's dealings with other sellers.
+ */
+function toAdminClient(client: ClientRecord) {
+  return { ...toPublicClient(client), inviteAccepted: client.firstSignInAt !== null }
+}
+
 function requireCaller(request: FastifyRequest): AuthenticatedUser {
   const caller = request.authUser
   if (!caller) throw new UnauthenticatedError()
@@ -82,7 +93,7 @@ export async function listClients(request: FastifyRequest, reply: FastifyReply) 
   const { clients, total } = await clientService.listClients(toActor(admin), limit, offset)
 
   return reply.code(200).send({
-    clients: clients.map(toPublicClient),
+    clients: clients.map(toAdminClient),
     pagination: { total, limit, offset }
   })
 }
@@ -100,7 +111,9 @@ export async function getClient(request: FastifyRequest, reply: FastifyReply) {
 
   const client = await clientService.getClientForCaller(id, caller)
 
-  return reply.code(200).send({ client: toPublicClient(client) })
+  // The customer reading their own record gets the public shape: the flag
+  // is the seller's working note, not part of the customer's data.
+  return reply.code(200).send({ client: caller.role === 'ADMIN' ? toAdminClient(client) : toPublicClient(client) })
 }
 
 /**
@@ -137,7 +150,7 @@ export async function updateClient(request: FastifyRequest, reply: FastifyReply)
     requestContext(request)
   )
 
-  return reply.code(200).send({ client: toPublicClient(updated) })
+  return reply.code(200).send({ client: toAdminClient(updated) })
 }
 
 export async function resendInvite(request: FastifyRequest, reply: FastifyReply) {

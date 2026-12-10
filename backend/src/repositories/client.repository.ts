@@ -127,7 +127,8 @@ const clientSelect = {
   email: true,
   phone: true,
   address: true,
-  createdAt: true
+  createdAt: true,
+  firstSignInAt: true
 } as const
 
 export type ClientRecord = {
@@ -141,6 +142,9 @@ export type ClientRecord = {
   phone: string | null
   address: string | null
   createdAt: Date
+  /** First sign-in after this record was created; null = not yet. Per
+   *  record, never the login's — see markSignedIn. */
+  firstSignInAt: Date | null
 }
 
 /** One of this organization's customers, or null — also for another
@@ -280,4 +284,20 @@ export async function updateClient(
   if (updated.count === 0) return null
 
   return findClientById(organizationId, id)
+}
+
+/**
+ * A login has signed in: every customer record of it that has not seen a
+ * sign-in yet gets this one. A record a seller adds later starts empty, so
+ * "inbjudan ej accepterad" means "not since THIS seller added them" — never
+ * the login's history, which would tell one seller about another (ADR 56).
+ *
+ * One statement, and after the first sign-in it matches nothing: the
+ * WHERE on firstSignInAt IS NULL keeps it from moving the date forward.
+ */
+export async function markSignedIn(userId: string, at: Date): Promise<void> {
+  await prisma.client.updateMany({
+    where: { userId, firstSignInAt: null },
+    data: { firstSignInAt: at }
+  })
 }

@@ -121,6 +121,13 @@ model Client {
   invoices  Invoice[]
   createdAt DateTime  @default(now())
 
+  /// The first time the login signed in AFTER this record was created: "has
+  /// this person logged in since this seller added them" — the clients page's
+  /// "inbjudan ej accepterad" (ADR 56, phase 5). Per record, never read from
+  /// the login: User.passwordSetAt would tell seller B at once that an
+  /// address it just added is another seller's active customer.
+  firstSignInAt DateTime?
+
   // A seller has each customer once — by email and by login. Another seller
   // having the same customer is no conflict at all.
   @@unique([organizationId, email])

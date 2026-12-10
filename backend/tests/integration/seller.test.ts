@@ -28,6 +28,7 @@ import { VatRate } from '../../src/lib/money.ts'
 import { renderInvoicePdf, sellerFor, termsInDays } from '../../src/services/pdf.service.tsx'
 import * as invoiceRepository from '../../src/repositories/invoice.repository.ts'
 import * as organizationRepository from '../../src/repositories/organization.repository.ts'
+import * as clientRepository from '../../src/repositories/client.repository.ts'
 import { renameOrganization } from '../../src/services/organization.service.ts'
 import { env } from '../../src/lib/env.ts'
 import { processEmailJob } from '../../src/jobs/workers/email.worker.ts'
@@ -787,3 +788,79 @@ describe('POST /clients/{id}/resend-invite — one answer for every login', () =
     expect((await authed(app, customerToken)('POST', `/clients/${clientOfA}/resend-invite`)).statusCode).toBe(403)
   })
 })
+
+// ─────────────────────────────────────────────────────────────
+// "Inbjudan ej accepterad" — per customer record (phase 5)
+// ─────────────────────────────────────────────────────────────
+
+describe('🔑 "inbjudan ej accepterad" is decided per customer record, never from the login', () => {
+  const flagSeenBy = async (as: () => ReturnType<typeof authed>, clientId: string) => {
+    const res = await as()('GET', `/clients/${clientId}`)
+    expect(res.statusCode).toBe(200)
+    return res.json().client.inviteAccepted
+  }
+  const firstSignInAt = async (clientId: string) =>
+    (await prisma.client.findUniqueOrThrow({ where: { id: clientId } })).firstSignInAt
+
+  test('a new customer is not accepted yet — in the list and on its own; the 201 carries no flag', async () => {
+    const email = `ny-inbjuden-${suffix}@kund.se`
+    const created = await asB()('POST', '/clients', { email, name: 'Ny kund' })
+    expect(created.statusCode).toBe(201)
+    expect(created.json().client).not.toHaveProperty('inviteAccepted')
+    const id: string = created.json().client.id
+    userIds.push((await prisma.client.findUniqueOrThrow({ where: { id } })).userId)
+
+    const list = await asB()('GET', '/clients?limit=100')
+    expect(list.json().clients.find((client: { id: string }) => client.id === id).inviteAccepted).toBe(false)
+    expect(await flagSeenBy(asB, id)).toBe(false)
+    await clearRateLimits()
+  })
+
+  test('🔑 seller B adding ANOTHER seller\'s active customer sees "not accepted" — B learns nothing about A', async () => {
+    const email = `aktiv-hos-a-${suffix}@kund.se`
+    const person = await createTestUser(orgA, email, 'CLIENT')
+    userIds.push(person.id)
+    const atA = (await prisma.client.findFirstOrThrow({ where: { userId: person.id, organizationId: orgA } })).id
+    await loginAs(app, email, '198.51.100.220') // signed in: A's record is accepted
+    expect(await flagSeenBy(asA, atA)).toBe(true)
+    const acceptedAtA = await firstSignInAt(atA)
+
+    // B adds the same address. Its record is new, so: not accepted — exactly
+    // what B would see for an address nobody had ever used.
+    const atB: string = (await asB()('POST', '/clients', { email, name: 'Samma person' })).json().client.id
+    expect(await flagSeenBy(asB, atB)).toBe(false)
+
+    // The person signs in again: now it is accepted at B too. A's date stays
+    // the first sign-in after A added them — it never moves.
+    await loginAs(app, email, '198.51.100.221')
+    expect(await flagSeenBy(asB, atB)).toBe(true)
+    expect(await firstSignInAt(atA)).toEqual(acceptedAtA)
+    await clearRateLimits()
+  })
+
+  test('the customer\'s own view, and GET /clients/me, carry no flag — it is the seller\'s note', async () => {
+    const own = await authed(app, customerToken)('GET', `/clients/${clientOfA}`)
+    expect(own.statusCode).toBe(200)
+    expect(own.json().client).not.toHaveProperty('inviteAccepted')
+    const mine = await authed(app, customerToken)('GET', '/clients/me')
+    expect(mine.json().clients.every((client: object) => !('inviteAccepted' in client))).toBe(true)
+  })
+
+  test('a failure to mark the records never fails the sign-in', async () => {
+    const email = `markering-fel-${suffix}@kund.se`
+    const person = await createTestUser(orgA, email, 'CLIENT')
+    userIds.push(person.id)
+    const mark = spyOn(clientRepository, 'markSignedIn').mockRejectedValue(new Error('connection reset'))
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const { accessToken } = await loginAs(app, email, '198.51.100.222')
+      expect(accessToken).toBeTruthy()
+      expect(logged.mock.calls.some(([message]) => String(message).includes('could not mark customer records'))).toBe(true)
+    } finally {
+      mark.mockRestore()
+      logged.mockRestore()
+      await clearRateLimits()
+    }
+  })
+})
+
