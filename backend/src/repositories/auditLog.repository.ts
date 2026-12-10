@@ -53,9 +53,67 @@ export async function createAuditEntry(entry: AuditEntry): Promise<void> {
   })
 }
 
+/**
+ * Inserts the row unless one with the same action already exists for the
+ * same record in the same organization. True when THIS call inserted it.
+ *
+ * For events that happen once per record and must be recorded exactly once
+ * however many requests race to record them — the archive's witness, the
+ * hash of a stored document (ADR 56, round 8).
+ *
+ * "Look, and insert if absent" is two statements; two callers can both
+ * look, both find nothing, and both insert. A transaction-scoped advisory
+ * lock on (action, record) makes the pair atomic: the second caller waits
+ * for the first to commit, then finds its row. The lock is a number, not a
+ * table row, and ends with the transaction — nothing else is blocked.
+ *
+ * Still its own transaction, never the caller's: the rule above holds.
+ */
+export async function createAuditEntryOnce(entry: AuditEntry & { resourceId: string }): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`audit-once:${entry.action}:${entry.resourceId}`}, 0))`
+    const existing = await tx.auditLog.findFirst({
+      where: { action: entry.action, resourceId: entry.resourceId, organizationId: entry.organizationId ?? null },
+      select: { id: true }
+    })
+    if (existing) return false
+    await tx.auditLog.create({
+      data: {
+        userId: entry.userId ?? null,
+        organizationId: entry.organizationId ?? null,
+        email: entry.email ?? null,
+        action: entry.action,
+        resource: entry.resource,
+        resourceId: entry.resourceId,
+        ipAddress: entry.ipAddress ?? null,
+        userAgent: entry.userAgent ?? null,
+        ...(entry.details ? { details: entry.details } : {})
+      }
+    })
+    return true
+  })
+}
+
 // ─────────────────────────────────────────────────────────────
 // Reading
 // ─────────────────────────────────────────────────────────────
+
+/**
+ * Whether an event has been recorded for a record in an organization.
+ * Served by the (resourceId, action) index, so it is cheap enough to ask on
+ * every download of an issued document.
+ */
+export async function auditEntryExists(
+  organizationId: string | null,
+  action: string,
+  resourceId: string
+): Promise<boolean> {
+  const row = await prisma.auditLog.findFirst({
+    where: { action, resourceId, organizationId },
+    select: { id: true }
+  })
+  return row !== null
+}
 
 export type AuditLogRow = {
   id: string

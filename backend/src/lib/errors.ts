@@ -23,6 +23,7 @@ export type ErrorCode =
   | 'RATE_LIMITED'
   | 'SERVICE_BUSY'
   | 'BUSINESS_RULE'
+  | 'DOCUMENT_UNAVAILABLE'
   | 'INTERNAL_ERROR'
 
 export class AppError extends Error {
@@ -173,6 +174,29 @@ export class ServiceBusyError extends AppError {
       details: { retryAfterSeconds }
     })
     this.retryAfterSeconds = retryAfterSeconds
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 500 — our fault, and we say so in words
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * An issued invoice's PDF could not be made (ADR 56, round 8): it had no
+ * archived copy yet, and rendering one failed. Nothing the caller did and
+ * nothing they can fix — so a 500, but a deliberate one: a customer trying
+ * to download their invoice reads what happened and what to do, instead of
+ * "Ett internt fel uppstod". The cause is logged and sent to Sentry where it
+ * is thrown; it never reaches the response.
+ */
+export class DocumentUnavailableError extends AppError {
+  constructor(options: { cause?: unknown } = {}) {
+    super(
+      'Fakturans PDF kan inte visas just nu. Felet har rapporterats till Fakturly – försök igen senare.',
+      500,
+      'DOCUMENT_UNAVAILABLE',
+      options
+    )
   }
 }
 

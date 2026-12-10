@@ -27,6 +27,16 @@
 // This file is presentation only. Every number arrives already calculated;
 // the only arithmetic is grouping VAT by rate for the totals block, and
 // that is a sum of stored integers.
+//
+// PAGINATION — no dynamic nodes, on purpose (ADR 56, round 8). react-pdf's
+// default engine lays a document out once, and then a SECOND time, page by
+// page, if the tree holds any `render` prop. From the 11th page on, that
+// second pass hands pdfkit garbage coordinates ("unsupported number:
+// -8.26e+21") and the whole render throws. Any render prop does it — even
+// one returning a constant — and the length of the lines only decides how
+// soon the 11th page comes. "Sida X av Y" was our only render prop, so it
+// is gone: every page names its document instead, which needs no second
+// pass. A test renders 200 lines of 500 characters (over 40 pages) to keep it so.
 
 import { Document, Page, Text, View, StyleSheet } from '@react-pdf/renderer'
 import { formatOre, totalDueOre } from '../lib/money.ts'
@@ -193,6 +203,29 @@ const plain = (ore: number) => formatOre(ore, '').trim()
 const vatPercent = (basisPoints: number) => `${basisPoints / 100} %`
 
 /**
+ * A line whose description is shorter than this is kept whole on one page
+ * (wrap={false}): two or three printed lines, so moving it to the next page
+ * wastes little, and a row cut in half is harder to read. A longer one may
+ * split across the page break — kept whole, a 500-character row (about
+ * eleven printed lines) would leave a gap of up to a third of a page.
+ */
+export const SHORT_ROW_CHARS = 120
+
+/**
+ * The table head moves to the next page unless this much of the first row
+ * fits under it (one printed line plus the row's padding), so a page never
+ * ends on a head with no lines.
+ */
+const HEAD_PRESENCE_AHEAD = 30
+
+/**
+ * The totals stay whole and start on a page where this much of what follows
+ * — the payment block — fits too: "Att betala" and how to pay it belong
+ * together.
+ */
+const TOTALS_PRESENCE_AHEAD = 60
+
+/**
  * Groups line VAT by rate for the totals block.
  *
  * The law asks for the taxable amount and the VAT amount PER RATE, not a
@@ -308,7 +341,7 @@ export function InvoiceDocument({
 
         {/* ── Lines ──────────────────────────────────────────── */}
         <View style={styles.table}>
-          <View style={styles.tableHead}>
+          <View style={styles.tableHead} minPresenceAhead={HEAD_PRESENCE_AHEAD}>
             <Text style={styles.colDescription}>Beskrivning</Text>
             <Text style={styles.colQty}>Antal</Text>
             <Text style={styles.colPrice}>À-pris</Text>
@@ -317,7 +350,7 @@ export function InvoiceDocument({
           </View>
 
           {invoice.items.map((item) => (
-            <View key={item.id} style={styles.row} wrap={false}>
+            <View key={item.id} style={styles.row} wrap={item.description.length >= SHORT_ROW_CHARS}>
               <Text style={styles.colDescription}>{item.description}</Text>
               <Text style={styles.colQty}>{item.quantity}</Text>
               <Text style={styles.colPrice}>{plain(item.unitPriceOre)}</Text>
@@ -328,7 +361,7 @@ export function InvoiceDocument({
         </View>
 
         {/* ── Totals ─────────────────────────────────────────── */}
-        <View style={styles.totals}>
+        <View style={styles.totals} wrap={false} minPresenceAhead={TOTALS_PRESENCE_AHEAD}>
           <View style={styles.totalRow}>
             <Text style={styles.totalLabel}>Netto</Text>
             <Text>{formatOre(invoice.netTotalOre, currency)}</Text>
@@ -411,13 +444,21 @@ export function InvoiceDocument({
           </Text>
         )}
 
-        {/* ── Footer ─────────────────────────────────────────── */}
+        {/*
+          ── Footer ───────────────────────────────────────────
+          Repeated on every page. Static text only: see PAGINATION at the
+          top — a `render` prop here ("Sida X av Y") crashes any document
+          of 11 pages or more. The document's own name and number tell a
+          loose page where it belongs.
+        */}
         <View style={styles.footer} fixed>
           <Text>
             {seller.name} · Org.nr {seller.orgNumber}
             {seller.fSkatt ? ' · Godkänd för F-skatt' : ''}
           </Text>
-          <Text render={({ pageNumber, totalPages }) => `Sida ${pageNumber} av ${totalPages}`} />
+          <Text>
+            {kind} {invoice.invoiceNumber}
+          </Text>
         </View>
       </Page>
     </Document>

@@ -1837,9 +1837,8 @@ cross-tenant test suite with a coverage guard (later).
   pdfkit's `clipBorderTop`); 30 render. A send now renders the invoice
   first and refuses with 422 ("dela upp den på flera fakturor") before
   anything is issued or counted; a draft's preview answers the same 422
-  instead of a 500. **Open:** the layout bug itself — dropping `wrap=
-  {false}` on the rows fixes 40 lines but not 100; left for a template
-  pass.
+  instead of a 500. *(Round 8 found the real cause — not the line table
+  but the footer's page numbers — and fixed it; see below.)*
 - *Info done:* the daily caps' Retry-After is the time to UTC midnight,
   when the day's key changes (it was the key's two-day TTL); adding an
   existing login is audited `LOGIN_REMINDER_SENT`, so the record of what
@@ -1848,9 +1847,104 @@ cross-tenant test suite with a coverage guard (later).
   currency, totals, dates, what it credits; in DEMO_MODE every PDF says
   "DEMO – INTE EN RIKTIG FAKTURA. BETALA INTE.", since line texts and
   addresses are free text the next visitor downloads.
-- *Left:* `InvoiceItem` rows of an issued invoice are not frozen in the
-  database (no code writes them after issue; a trigger there needs the
-  same wipe escape hatch as the archive).
+- *Left at the time:* `InvoiceItem` rows of an issued invoice were not
+  frozen in the database. Round 8 froze them (below).
+
+**Round 8 — review of round 7 (3 medium, 5 low; one owner decision):**
+
+- **The "40 long lines" crash was the page numbers, not the table.**
+  Reproduced outside the app and narrowed down: 30 lines of 500 characters
+  render, 40 throw (`unsupported number: -8.26e+21` from pdfkit) — and so
+  do 300 lines of 50 characters, which never wrap at all. The trigger is
+  the page count: react-pdf's default engine lays a document out once,
+  then a second time, page by page, if the tree holds any `render` prop,
+  and from the 11th page on that second pass produces garbage coordinates.
+  A `render` returning a constant string crashes the same way; the same
+  template with a static footer renders 200 lines of 500 characters (42
+  pages). `wrap={false}` on the rows only mattered because unsplittable
+  rows reach page 11 sooner. So the review's diagnosis ("rows mishandled at
+  page breaks") was half right, and its fix alone would have moved the
+  limit, not removed it.
+  - **Owner's decision (pop-up, 2026-12-09): drop "Sida X av Y".** The
+    footer repeats the document's kind and number ("Faktura 2026-0007") on
+    every page instead — static text, so a loose page still says where it
+    belongs, and no second pass. Rejected: react-pdf's opt-in
+    `experimentalPagination` engine (renders all of it, page numbers
+    intact, but labelled experimental, and a minor update could change the
+    layout of new documents); stamping page numbers afterwards with
+    pdf-lib (a second library and a re-save of every PDF). Page numbers
+    can return when react-pdf's next major makes the new engine the
+    default.
+  - The layout changes the review asked for are in too, on their own
+    merits: a line under 120 characters stays whole on one page, a longer
+    one may split (kept whole, a 500-character line left up to a third of
+    a page empty); the table head needs room for its first row
+    (`minPresenceAhead`), and the totals stay whole and start where the
+    payment block fits after them.
+  - Pinned: invoices of 40 and of 200 lines of 500 characters (200 is the
+    validator's maximum) are previewed, sent, archived and served, and every
+    page names the document; a test greps the template for any `render`
+    prop, which is what brings the crash back. The printability check stays
+    as a last-resort guard (its test now forces a renderer failure).
+- **A failed lazy archive is a Swedish 500, not a bare one.** An issued
+  document with no archived copy (archiving at issue failed, or it predates
+  the archive) that cannot be rendered on download answers 500
+  `DOCUMENT_UNAVAILABLE`, "Fakturans PDF kan inte visas just nu. Felet har
+  rapporterats till Fakturly – försök igen senare." Not a 422: nothing the
+  caller can edit fixes an issued document. The renderer's error goes to
+  the log and Sentry, never into the response. Every other failure on that
+  path (a hash that no longer matches, the database) stays the generic 500.
+- **Every archived document has its witness.** `DOCUMENT_ARCHIVED` holds
+  the hash outside the archive, and the audit write never fails a request
+  (by design), so it could go missing. Now every download of an issued
+  document checks for it (one read on a new index, `AuditLog(resourceId,
+  action)`) and writes it if absent — **after** the bytes are verified
+  against their hash, so a tampered file never gets a witness. Exactly one
+  row, however many downloads race: the check and the insert run under a
+  transaction-scoped advisory lock (`createAuditEntryOnce`), in a
+  transaction of their own, never the business one. A witness missing on a
+  document stored more than a minute ago is also reported (error log,
+  Sentry): either the write failed then, or the row was removed. Younger
+  than that, it is the call that stored the document, about to write it.
+  *Accepted:* a witness written late records the hash of what is stored
+  NOW. Someone able to delete audit rows and swap a document with its own
+  matching hash could get the forgery witnessed by the next download — but
+  they could as well have inserted the witness themselves; the defence
+  against them is the database's access control, not this row. The row's
+  `createdAt` against the document's shows that it was late.
+- **The lines of an issued invoice are frozen in the database** (migration
+  `20261211090000_invoice_items_frozen`). UPDATE and DELETE of a line whose
+  invoice is not a DRAFT are refused, as is moving a draft's line onto an
+  issued invoice, and TRUNCATE always — unless the transaction declares a
+  wipe with the archive's flag (`fakturly.archive_wipe`: the demo's nightly
+  reset, the tests' cleanup). INSERT stays allowed: `createCreditNote`
+  issues the credit note together with its lines, in one transaction; what
+  an issued invoice charges is frozen anyway (totals in
+  `invoice_issued_frozen`, the document in the archive). A line whose
+  invoice is already gone passes — that is a draft's delete cascading; an
+  issued invoice is held by its ledger rows and its archived document
+  (ON DELETE RESTRICT).
+- **One admin's failed change notice silences no one else.** Each admin's
+  notice has its own `try`; every admin address is known before the first
+  send, so a failed send to an admin still keeps that address from getting
+  the stranger's version. Before, a mail error on the first admin skipped
+  the others and the previous address.
+- **Accepted, and recorded:**
+  - *Send budgets are spent before the work.* The daily caps are counted
+    before an invoice is issued or an email built, so a send that then
+    fails has cost one unit of the day's budget. Counting after would let
+    a burst of concurrent requests all pass the check before any of them
+    is counted.
+  - *The previous-address notice can reach an address an admin chose*, at
+    most 5 times a day per organization, with no text an admin typed (only
+    the organisationsnummer, the names of the changed fields and what to
+    do). Telling the old address is the point of the notice; the budget
+    and the fixed text are what keep it from being a way to mail strangers.
+  - *The archive is written right after the issuing commit*, not inside
+    it (a render would hold the invoice row's lock). A crash between the
+    two leaves an issued invoice with no stored document; the first
+    download archives it from the same frozen data, and the witness check
+    above covers the audit row.
 
 **Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
 scoped is left printing another tenant's details. The release still waits

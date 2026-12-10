@@ -17,6 +17,8 @@
 import { env } from '../lib/env.ts'
 import {
   createAuditEntry,
+  createAuditEntryOnce,
+  auditEntryExists,
   findAuditEntries,
   type AuditEntry,
   type AuditLogFilter,
@@ -119,15 +121,7 @@ export type AuditInput = Omit<AuditEntry, 'action' | 'resource' | 'organizationI
  */
 export async function record(input: AuditInput): Promise<void> {
   try {
-    // The demo publishes its audit log to anyone who clicks "admin". An IP
-    // address, a browser string and a typed-in email are personal data under
-    // GDPR, and a visitor who mistypes their own address into the demo login
-    // must not find it on a public screen. So the demo records WHAT happened
-    // and WHO (by account), never from where.
-    const entry = env.DEMO_MODE
-      ? { ...input, ipAddress: null, userAgent: null, email: null }
-      : input
-    await createAuditEntry(entry)
+    await createAuditEntry(forStorage(input))
   } catch (error) {
     // Never rethrow. See rule 2 above.
     console.error('[audit] failed to write audit entry', {
@@ -136,6 +130,41 @@ export async function record(input: AuditInput): Promise<void> {
       error: error instanceof Error ? error.message : String(error)
     })
   }
+}
+
+/**
+ * The demo publishes its audit log to anyone who clicks "admin". An IP
+ * address, a browser string and a typed-in email are personal data under
+ * GDPR, and a visitor who mistypes their own address into the demo login
+ * must not find it on a public screen. So the demo records WHAT happened
+ * and WHO (by account), never from where.
+ */
+function forStorage<T extends AuditInput>(input: T): T {
+  return env.DEMO_MODE ? { ...input, ipAddress: null, userAgent: null, email: null } : input
+}
+
+/**
+ * Records an event that happens once per record — exactly once, however
+ * many requests race to record it. True when this call wrote the row;
+ * false when it was already there, or when the write failed (logged, never
+ * thrown: rule 2, as for record()).
+ */
+export async function recordOnce(input: AuditInput & { resourceId: string }): Promise<boolean> {
+  try {
+    return await createAuditEntryOnce(forStorage(input))
+  } catch (error) {
+    console.error('[audit] failed to write audit entry', {
+      action: input.action,
+      resource: input.resource,
+      error: error instanceof Error ? error.message : String(error)
+    })
+    return false
+  }
+}
+
+/** Whether an event has been recorded for a record in an organization. */
+export async function isRecorded(organizationId: string | null, action: string, resourceId: string): Promise<boolean> {
+  return auditEntryExists(organizationId, action, resourceId)
 }
 
 /**

@@ -526,6 +526,9 @@ model AuditLog {
   @@index([action, createdAt]) // "visa alla misslyckade inloggningar senaste timmen"
   @@index([email, createdAt]) // "attackeras den här e-posten?"
   @@index([organizationId, createdAt]) // an admin's audit view (phase 3)
+  // "has this record had this event?" — the archive's witness is looked up
+  // on every download of an issued document (ADR 56, round 8)
+  @@index([resourceId, action])
 }
 
 // ─────────────────────────────────────────────────────────────

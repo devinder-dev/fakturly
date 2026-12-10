@@ -452,6 +452,31 @@ describe('/organization — the admin\'s own company', () => {
     expect((await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).bankgiro).toBe('540-2961')
   })
 
+  test('🔑 one admin\'s failed notice silences no one else: every other admin and the previous address are still told (round 8)', async () => {
+    const secondAdmin = `seller-b2-${suffix}@fakturly.se`
+    userIds.push((await createTestUser(orgB, secondAdmin, 'ADMIN')).id)
+    const before = await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })
+    const firstAdmin = `seller-b-${suffix}@fakturly.se`
+
+    const delivered: string[] = []
+    const mail = spyOn(mailer, 'sendEmail').mockImplementation(async (message: EmailMessage) => {
+      if (message.to === firstAdmin) throw new Error('mailbox unavailable')
+      delivered.push(message.to)
+      return { messageId: `test-${delivered.length}` }
+    })
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect((await asB()('PATCH', '/organization', { bankgiro: '5050-1055' })).statusCode).toBe(200)
+      // Whichever order the admins come in, the failure to the first stops nothing.
+      expect(delivered.sort()).toEqual([before.email, secondAdmin].sort())
+      expect(logged.mock.calls.some(([message]) => String(message).includes('change notice to an admin failed'))).toBe(true)
+    } finally {
+      mail.mockRestore()
+      logged.mockRestore()
+      await clearRateLimits()
+    }
+  })
+
   test('🏁 five changes at once: each "from" is what that change replaced — the read is under the row lock', async () => {
     const start = (await prisma.organization.findUniqueOrThrow({ where: { id: orgB } })).paymentTermsDays
     const results = await Promise.all(

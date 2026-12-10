@@ -240,27 +240,37 @@ async function noticeOfChange(
   //    made by the operator, so this mails no one a seller picked — and no
   //    budget may silence it: the sixth bankgiro change of the day is the
   //    one that most needs telling (round-7 security audit, L2).
-  const adminAddresses = new Set<string>()
+  let admins: Awaited<ReturnType<typeof userRepository.findAdminsOfOrganization>>
   try {
-    const admins = await userRepository.findAdminsOfOrganization(after.id)
-    for (const admin of admins) {
-      adminAddresses.add(admin.email.toLowerCase())
+    admins = await userRepository.findAdminsOfOrganization(after.id)
+  } catch (error) {
+    failed('reading the admins for the change notice')(error)
+    return // without the admin list, the previous address may be an admin's
+  }
+  // Every admin address is known BEFORE any send, so a failed send to an
+  // admin still counts as "an admin was told" below — that address must
+  // never get the stranger's version instead.
+  const adminAddresses = new Set(admins.map((admin) => admin.email.toLowerCase()))
+  const changeLines = changes.map((change) => ({
+    label: change.label,
+    from: change.from === null ? '(inget)' : String(change.from),
+    to: change.to === null ? '(inget)' : String(change.to)
+  }))
+  // One try per admin (round 8): a mail error for the first admin must not
+  // leave the second, or the previous address, untold.
+  for (const admin of admins) {
+    try {
       await sendChangeNoticeToAdmin({
         to: admin.email,
         organizationName: after.name,
         orgNumber: after.orgNumber,
-        changes: changes.map((change) => ({
-          label: change.label,
-          from: change.from === null ? '(inget)' : String(change.from),
-          to: change.to === null ? '(inget)' : String(change.to)
-        })),
+        changes: changeLines,
         changedAt,
         userId: admin.id
       })
+    } catch (error) {
+      failed('change notice to an admin')(error)
     }
-  } catch (error) {
-    failed('change notice to the admins')(error)
-    return // without the admin list, the previous address may be an admin's
   }
 
   // 2. The previous company address — chosen by an admin earlier, so

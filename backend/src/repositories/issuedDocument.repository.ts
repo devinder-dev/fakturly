@@ -11,7 +11,12 @@ import { prisma } from '../lib/prisma.ts'
 export type StoredDocument = {
   sha256: string
   pdf: Uint8Array<ArrayBuffer>
+  /** When it was stored — how long it has been without a witness, if it has none. */
+  createdAt: Date
 }
+
+/** What is stored: the bytes and their hash. The database sets the time. */
+export type DocumentToStore = Pick<StoredDocument, 'sha256' | 'pdf'>
 
 /** The stored PDF of one of THIS organization's documents, or null. */
 export async function findIssuedDocument(
@@ -20,7 +25,7 @@ export async function findIssuedDocument(
 ): Promise<StoredDocument | null> {
   return prisma.issuedDocument.findFirst({
     where: { organizationId, invoiceId },
-    select: { sha256: true, pdf: true }
+    select: { sha256: true, pdf: true, createdAt: true }
   })
 }
 
@@ -38,7 +43,7 @@ export async function findIssuedDocument(
 export async function insertIssuedDocumentOnce(
   organizationId: string,
   invoiceId: string,
-  document: StoredDocument
+  document: DocumentToStore
 ): Promise<boolean> {
   const { count } = await prisma.issuedDocument.createMany({
     data: [{ organizationId, invoiceId, sha256: document.sha256, pdf: document.pdf }],

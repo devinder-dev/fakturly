@@ -26,10 +26,10 @@ import * as issuedDocumentRepository from '../repositories/issuedDocument.reposi
 import type { OrganizationRecord } from '../repositories/organization.repository.ts'
 import type { ClientRecord } from '../repositories/client.repository.ts'
 import type { StoredDocument } from '../repositories/issuedDocument.repository.ts'
-import { BusinessRuleError, NotFoundError } from '../lib/errors.ts'
+import { BusinessRuleError, DocumentUnavailableError, NotFoundError } from '../lib/errors.ts'
 import { captureException } from '../lib/sentry.ts'
 import { env } from '../lib/env.ts'
-import { record, AuditAction, AuditResource } from './audit.service.ts'
+import { recordOnce, isRecorded, AuditAction, AuditResource } from './audit.service.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 
 /**
@@ -185,6 +185,80 @@ function asIssued(invoice: InvoiceRecord): InvoiceRecord {
   return { ...invoice, status: 'SENT', paidAt: null, lateFeeOre: 0, reminderFeeOre: 0, creditNotes: [] }
 }
 
+/**
+ * A render that failed while archiving — kept apart from every other
+ * failure (a broken hash, a lost database), so a download can tell the
+ * caller in Swedish what happened. Its `cause` is the renderer's error.
+ */
+class RenderFailed extends Error {
+  constructor(invoiceId: string, cause: unknown) {
+    super(`Issued document ${invoiceId} could not be rendered for the archive`, { cause })
+    this.name = 'RenderFailed'
+  }
+}
+
+async function renderAsIssued(invoice: InvoiceRecord): Promise<RenderedPdf> {
+  try {
+    return await renderInvoicePdf(asIssued(invoice))
+  } catch (error) {
+    if (error instanceof NotFoundError) throw error
+    throw new RenderFailed(invoice.id, error)
+  }
+}
+
+/**
+ * The call that stores a document writes its witness a moment later. A
+ * document younger than this without one is that moment, seen by a second
+ * download; an older one lost its witness, and that is worth an alert.
+ */
+const WITNESS_GRACE_MS = 60_000
+
+/**
+ * Makes sure the archived document has its witness: one DOCUMENT_ARCHIVED
+ * row, in the audit log, with the hash of the bytes stored (ADR 56,
+ * round 8). Called only with VERIFIED bytes — a tampered file must never
+ * get a witness written for it.
+ *
+ * Normally the call that stored the document writes it. If that write was
+ * lost (the audit write never fails the request, by design), the next
+ * download writes it — exactly once, however many downloads race
+ * (recordOnce). One indexed read per download when all is well.
+ */
+async function ensureWitness(invoice: InvoiceRecord, document: StoredDocument, storedNow: boolean): Promise<void> {
+  if (!storedNow) {
+    try {
+      if (await isRecorded(invoice.organizationId, AuditAction.DOCUMENT_ARCHIVED, invoice.id)) return
+    } catch (error) {
+      // The bytes are verified; a failed look-up of their witness must not
+      // turn a good download into a 500. The next download looks again.
+      console.error('[pdf] could not look up the DOCUMENT_ARCHIVED witness', {
+        invoiceId: invoice.id,
+        error: error instanceof Error ? error.message : String(error)
+      })
+      return
+    }
+  }
+
+  const written = await recordOnce({
+    action: AuditAction.DOCUMENT_ARCHIVED,
+    resource: AuditResource.INVOICE,
+    userId: null,
+    organizationId: invoice.organizationId,
+    resourceId: invoice.id,
+    details: { sha256: document.sha256, bytes: document.pdf.length }
+  })
+
+  if (written && !storedNow && Date.now() - document.createdAt.getTime() > WITNESS_GRACE_MS) {
+    // Either the audit write failed when it was stored (logged then), or
+    // the row was removed. Recorded now, from bytes that match their hash.
+    console.error('[pdf] archived document had no DOCUMENT_ARCHIVED witness; written now', {
+      invoiceId: invoice.id,
+      storedAt: document.createdAt.toISOString()
+    })
+    captureException(new Error('Archived document had no DOCUMENT_ARCHIVED witness'), { invoiceId: invoice.id })
+  }
+}
+
 /** The stored bytes, if they are still the bytes that were stored. */
 function verified(invoice: InvoiceRecord, stored: StoredDocument): StoredDocument {
   // The database computed the same hash on insert (a CHECK), and refuses
@@ -204,6 +278,11 @@ function verified(invoice: InvoiceRecord, stored: StoredDocument): StoredDocumen
  * Safe to race: two first downloads both render, the database keeps the
  * first insert (ON CONFLICT DO NOTHING), and both return what was KEPT.
  * A document, once stored, is never replaced.
+ *
+ * Every path ends with ensureWitness, AFTER the bytes are verified: the
+ * DOCUMENT_ARCHIVED row holds the hash of what was KEPT, in the audit log,
+ * outside the archive — a file later swapped together with its own hash
+ * still disagrees with it. Exactly one such row per document.
  */
 export async function archiveIssuedDocument(invoice: InvoiceRecord): Promise<StoredDocument> {
   if (invoice.status === 'DRAFT') {
@@ -212,33 +291,23 @@ export async function archiveIssuedDocument(invoice: InvoiceRecord): Promise<Sto
   }
 
   const existing = await issuedDocumentRepository.findIssuedDocument(invoice.organizationId, invoice.id)
-  if (existing) return verified(invoice, existing)
+  if (existing) {
+    const document = verified(invoice, existing)
+    await ensureWitness(invoice, document, false)
+    return document
+  }
 
-  const { bytes } = await renderInvoicePdf(asIssued(invoice))
-  const sha256 = sha256Hex(bytes)
+  const { bytes } = await renderAsIssued(invoice)
   const storedNow = await issuedDocumentRepository.insertIssuedDocumentOnce(invoice.organizationId, invoice.id, {
-    sha256,
+    sha256: sha256Hex(bytes),
     pdf: new Uint8Array(bytes)
   })
 
-  if (storedNow) {
-    // Only the call whose insert won records it — so exactly one row per
-    // document, holding the hash of what was KEPT. In the audit log, outside
-    // the archive: a file later swapped together with its own hash still
-    // disagrees with this row.
-    await record({
-      action: AuditAction.DOCUMENT_ARCHIVED,
-      resource: AuditResource.INVOICE,
-      userId: null,
-      organizationId: invoice.organizationId,
-      resourceId: invoice.id,
-      details: { sha256, bytes: bytes.length }
-    })
-  }
-
   const stored = await issuedDocumentRepository.findIssuedDocument(invoice.organizationId, invoice.id)
   if (!stored) throw new Error(`The archived document of invoice ${invoice.id} was not stored`)
-  return verified(invoice, stored)
+  const document = verified(invoice, stored)
+  await ensureWitness(invoice, document, storedNow)
+  return document
 }
 
 /** The 422 for a document the renderer cannot draw. */
@@ -249,8 +318,11 @@ const unprintable = () =>
 
 /**
  * Renders a draft, or throws a 422 if the renderer cannot draw it. The
- * cause is logged — today a known layout bug in the line table with many
- * long lines (ADR 56, round-7 security audit).
+ * cause is logged and sent to Sentry. A last-resort guard: every invoice
+ * the validator accepts — up to 200 lines of 500 characters — renders
+ * since round 8 (the crash was react-pdf's second layout pass at 11+
+ * pages, not the line table; see pdf/InvoiceDocument.tsx). If something
+ * new trips it, valid input is refused with a reason instead of a 500.
  */
 async function renderDraftOrRefuse(invoice: InvoiceRecord): Promise<RenderedPdf> {
   try {
@@ -301,6 +373,23 @@ export async function documentForDownload(invoice: InvoiceRecord): Promise<Rende
   // A preview the renderer cannot draw is the admin's to fix (split the
   // lines), so a 422 that says so — not a 500.
   if (invoice.status === 'DRAFT') return renderDraftOrRefuse(invoice)
-  const stored = await archiveIssuedDocument(invoice)
-  return { bytes: Buffer.from(stored.pdf), filename: filenameOf(invoice) }
+
+  try {
+    const stored = await archiveIssuedDocument(invoice)
+    return { bytes: Buffer.from(stored.pdf), filename: filenameOf(invoice) }
+  } catch (error) {
+    // An issued document with no archived copy yet (archiving at issue
+    // failed, or it predates the archive) that cannot be rendered now.
+    // Nobody can fix it by editing — it is issued — so not a 422; and not
+    // a bare 500 either: the customer is told, in Swedish, and we are told
+    // through Sentry. Every other failure (a hash that no longer matches,
+    // the database) stays the generic 500 the error handler reports.
+    if (!(error instanceof RenderFailed)) throw error
+    console.error('[pdf] an issued document could not be rendered for its archive', {
+      invoiceId: invoice.id,
+      error: error.cause
+    })
+    captureException(error.cause, { invoiceId: invoice.id })
+    throw new DocumentUnavailableError({ cause: error })
+  }
 }

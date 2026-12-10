@@ -59,6 +59,19 @@ export async function deleteIssuedDocuments(where: Prisma.IssuedDocumentWhereInp
 }
 
 /**
+ * Deletes invoice lines — which the database refuses for an issued invoice
+ * unless the transaction declares a wipe (migration 20261211090000, same
+ * flag as the archive). Only test cleanup needs it; src/ deletes lines
+ * only with their draft, and the demo's nightly wipe.
+ */
+export async function deleteInvoiceItems(where: Prisma.InvoiceItemWhereInput): Promise<void> {
+  await prisma.$transaction([
+    prisma.$executeRaw`SELECT set_config('fakturly.archive_wipe', 'on', true)`,
+    prisma.invoiceItem.deleteMany({ where })
+  ])
+}
+
+/**
  * The text a PDF shows, in drawing order, joined by " | ".
  *
  * Enough of a PDF reader for our own documents: react-pdf compresses each
@@ -369,7 +382,7 @@ export async function cleanupUsers(userIds: string[]): Promise<void> {
       await deleteIssuedDocuments({ invoiceId: { in: invoiceIds } })
       await prisma.transaction.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
       await prisma.emailLog.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
-      await prisma.invoiceItem.deleteMany({ where: { invoiceId: { in: invoiceIds } } })
+      await deleteInvoiceItems({ invoiceId: { in: invoiceIds } })
       await prisma.invoice.deleteMany({ where: { id: { in: invoiceIds } } })
     }
 

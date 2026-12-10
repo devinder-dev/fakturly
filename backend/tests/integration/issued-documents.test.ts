@@ -8,7 +8,8 @@
 // PDF text is compressed, so "what the document says" is read from the
 // uncompressed metadata: the subject line names the buyer.
 
-import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
+import { describe, test, expect, beforeAll, beforeEach, afterAll, spyOn } from 'bun:test'
+import * as reactPdf from '@react-pdf/renderer'
 import { createHash } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
@@ -36,8 +37,11 @@ import * as invoiceRepository from '../../src/repositories/invoice.repository.ts
 import * as clientRepository from '../../src/repositories/client.repository.ts'
 import * as issuedDocumentRepository from '../../src/repositories/issuedDocument.repository.ts'
 import { buyerFor } from '../../src/services/pdf.service.tsx'
+import { SHORT_ROW_CHARS } from '../../src/pdf/InvoiceDocument.tsx'
 import { secondsUntilTomorrow, INVOICE_EMAILS_PER_CUSTOMER_PER_DAY, INVOICE_EMAILS_PER_DAY } from '../../src/services/sendLimits.service.ts'
 import { env } from '../../src/lib/env.ts'
+import * as sentry from '../../src/lib/sentry.ts'
+import * as auditService from '../../src/services/audit.service.ts'
 
 let app: FastifyInstance
 let organizationId: string
@@ -501,23 +505,13 @@ describe('📮 a send is refused BEFORE anything is issued', () => {
   })
 
   test('🖨️ an invoice the renderer cannot draw is refused with 422 — never issued, its budget unspent', async () => {
-    // Forty lines of 500 characters: valid input, and today past what the
-    // line table can lay out (a known react-pdf crash; ADR 56).
-    const res = await asAdmin()('POST', '/invoices', {
-      clientId: customer.id,
-      dueDate: '2027-01-31T00:00:00.000Z',
-      items: Array.from({ length: 40 }, (_, i) => ({
-        // Real words: the crash needs lines that word-wrap.
-        description: `Rad ${i}: ${'lång beskrivning '.repeat(40)}`.slice(0, 500),
-        quantity: 1,
-        unitPriceOre: 10_000,
-        vatRate: VatRate.STANDARD
-      }))
-    })
-    expect(res.statusCode).toBe(201)
-    const id: string = res.json().invoice.id
+    // Every invoice the validator accepts renders since round 8 (see the
+    // 📏 describe below), so the renderer is made to fail: this pins the
+    // last-resort guard, not a known bug.
+    const id = await draft()
     const budget = `fakturly:org:invoice-emails:${organizationId}:client:${customer.id}:${day()}`
     const spentBefore = await redis.get(budget)
+    const render = spyOn(reactPdf, 'renderToBuffer').mockRejectedValue(new Error('unsupported number: -8.26e+21'))
     const logged = spyOn(console, 'error').mockImplementation(() => {})
     try {
       const send = await asAdmin()('POST', `/invoices/${id}/send`)
@@ -530,6 +524,7 @@ describe('📮 a send is refused BEFORE anything is issued', () => {
       const preview = await asAdmin()('GET', `/invoices/${id}/pdf`)
       expect(preview.statusCode).toBe(422)
     } finally {
+      render.mockRestore()
       logged.mockRestore()
     }
   })
@@ -630,5 +625,310 @@ describe('🗄️ the database guards the archive and the issued invoice (migrat
       tx.invoice.update({ where: { id: issued }, data: { reminderFeeOre: 6_000, lateFeeOre: 100, status: 'OVERDUE' } })
     )
     expect(outcome).toBeInstanceOf(RolledBack)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Round 8
+// ─────────────────────────────────────────────────────────────
+
+/** n lines of real words (the crash needed lines that word-wrap). */
+const longLines = (n: number, length = 500) =>
+  Array.from({ length: n }, (_, i) => ({
+    description: `Rad ${i}: ${'lång beskrivning '.repeat(40)}`.slice(0, length),
+    quantity: 1,
+    unitPriceOre: 10_000,
+    vatRate: VatRate.STANDARD
+  }))
+
+const pageCount = (bytes: Uint8Array) => (Buffer.from(bytes).toString('latin1').match(/\/Type \/Page[^s]/g) ?? []).length
+
+describe('📏 every invoice the validator accepts renders (round 8)', () => {
+  // Many downloads and sends in one file: the per-caller limit and the
+  // customer's daily invoice-email budget are reset for each test.
+  beforeEach(async () => {
+    await clearRateLimits()
+  })
+
+  // Round 7 refused 40 lines of 500 characters with a 422. The cause was
+  // not the line table: react-pdf's default engine re-lays out every page
+  // when the tree holds a `render` prop, and from page 11 on that pass
+  // throws. The footer's "Sida X av Y" was the only one, and is gone.
+  test.each([40, 200])('%i lines of 500 characters: previewed, sent, archived and served', async (lines) => {
+    const created = await asAdmin()('POST', '/invoices', {
+      clientId: customer.id,
+      dueDate: '2027-01-31T00:00:00.000Z',
+      items: longLines(lines)
+    })
+    expect(created.statusCode).toBe(201)
+    const id: string = created.json().invoice.id
+
+    expect((await asAdmin()('GET', `/invoices/${id}/pdf`)).statusCode).toBe(200) // the draft's preview
+    const send = await asAdmin()('POST', `/invoices/${id}/send`)
+    expect(send.statusCode).toBe(200)
+
+    const [row] = await stored(id)
+    expect(row).toBeDefined()
+    const served = await download(customerToken, id)
+    expect(sha256(served)).toBe(row!.sha256)
+
+    // Every page names its document in the footer — on 200 lines, well past
+    // the 10 pages the old footer survived.
+    const pages = pageCount(served)
+    if (lines === 200) expect(pages).toBeGreaterThan(10)
+    const { invoiceNumber } = send.json().invoice
+    const named = pdfText(served).split(invoiceNumber).length - 1
+    expect(named).toBeGreaterThanOrEqual(pages)
+    await clearInvoiceEmailBudgets()
+  }, 30_000)
+
+  test('📜 the template holds no dynamic node — the one thing that brings the crash back', async () => {
+    // A grep, like the archive's: `render={…}` (or a render prop passed any
+    // other way) anywhere in the document re-enables react-pdf's second
+    // layout pass. If page numbers are wanted again, it must be another way.
+    const source = await readFile(join(import.meta.dir, '../../src/pdf/InvoiceDocument.tsx'), 'utf8')
+    const code = source
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('//') && !line.trim().startsWith('*'))
+      .join('\n')
+      .replace(/\{\/\*[\s\S]*?\*\/\}/g, '') // JSX comments
+    expect(code).not.toMatch(/\brender\s*[=:]/)
+  })
+
+  test(`a line under ${SHORT_ROW_CHARS} characters stays whole on one page; a longer one may split`, async () => {
+    const created = await asAdmin()('POST', '/invoices', {
+      clientId: customer.id,
+      dueDate: '2027-01-31T00:00:00.000Z',
+      // Enough short lines to need a second page, then long ones.
+      items: [...longLines(60, SHORT_ROW_CHARS - 1), ...longLines(10)]
+    })
+    expect(created.statusCode).toBe(201)
+    const preview = await asAdmin()('GET', `/invoices/${created.json().invoice.id}/pdf`)
+    expect(preview.statusCode).toBe(200)
+    // Splitting is react-pdf's to do; what is ours is that the document
+    // renders and spills onto further pages rather than overflowing one.
+    expect(pageCount(preview.rawPayload)).toBeGreaterThan(1)
+  }, 30_000)
+})
+
+describe('🖨️ an issued document with no archived copy that cannot be rendered', () => {
+  // Many downloads and sends in one file: the per-caller limit and the
+  // customer's daily invoice-email budget are reset for each test.
+  beforeEach(async () => {
+    await clearRateLimits()
+  })
+
+  test('is a 500 that says so in Swedish, goes to Sentry, and stores nothing — the next good render archives it', async () => {
+    const id = await sent()
+    await deleteIssuedDocuments({ invoiceId: id }) // as if archiving at issue had failed
+    const renderError = new Error('unsupported number: -8.26e+21')
+    const render = spyOn(reactPdf, 'renderToBuffer').mockRejectedValue(renderError)
+    const reported = spyOn(sentry, 'captureException').mockImplementation(() => {})
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      for (const token of [customerToken, adminToken]) {
+        const res = await authed(app, token)('GET', `/invoices/${id}/pdf`)
+        expect(res.statusCode).toBe(500)
+        expect(res.json().error.code).toBe('DOCUMENT_UNAVAILABLE')
+        expect(res.json().error.message).toContain('kan inte visas just nu')
+        expect(res.headers['content-type']).not.toBe('application/pdf')
+      }
+      // The renderer's own error reaches Sentry and the log — never the response.
+      expect(reported.mock.calls.some(([error]) => error === renderError)).toBe(true)
+      expect(logged.mock.calls.some(([message]) => String(message).includes('could not be rendered for its archive'))).toBe(true)
+      expect(await stored(id)).toHaveLength(0)
+    } finally {
+      render.mockRestore()
+      reported.mockRestore()
+      logged.mockRestore()
+    }
+
+    await download(customerToken, id)
+    expect(await stored(id)).toHaveLength(1)
+  })
+})
+
+describe('🧾 every archived document has its witness (round 8)', () => {
+  // Many downloads and sends in one file: the per-caller limit and the
+  // customer's daily invoice-email budget are reset for each test.
+  beforeEach(async () => {
+    await clearRateLimits()
+  })
+
+  const witnesses = (id: string) => prisma.auditLog.findMany({ where: { action: 'DOCUMENT_ARCHIVED', resourceId: id } })
+  const dropWitness = (id: string) => prisma.auditLog.deleteMany({ where: { action: 'DOCUMENT_ARCHIVED', resourceId: id } }) // test-only
+
+  test('a download that finds the document without its witness writes it — the hash of the stored bytes, under the organization', async () => {
+    const id = await sent()
+    await dropWitness(id)
+
+    await download(customerToken, id)
+    const [row] = await stored(id)
+    const rows = await witnesses(id)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.organizationId).toBe(organizationId)
+    expect(rows[0]!.userId).toBeNull()
+    expect(rows[0]!.details).toEqual({ sha256: row!.sha256, bytes: row!.pdf.length })
+
+    await download(adminToken, id) // and never a second one
+    expect(await witnesses(id)).toHaveLength(1)
+  })
+
+  test('🏁 five downloads at once find it missing: exactly one witness', async () => {
+    const id = await sent()
+    await dropWitness(id)
+    await Promise.all(Array.from({ length: 5 }, () => download(adminToken, id)))
+    expect(await witnesses(id)).toHaveLength(1)
+  })
+
+  test('missing for longer than a minute: written AND reported — a lost witness is an anomaly', async () => {
+    const id = await sent()
+    await dropWitness(id)
+    const real = issuedDocumentRepository.findIssuedDocument
+    const aged = spyOn(issuedDocumentRepository, 'findIssuedDocument').mockImplementation(async (org, invoiceId) => {
+      const document = await real(org, invoiceId)
+      return document && { ...document, createdAt: new Date(document.createdAt.getTime() - 2 * 60_000) }
+    })
+    const reported = spyOn(sentry, 'captureException').mockImplementation(() => {})
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await download(adminToken, id)
+      expect(await witnesses(id)).toHaveLength(1)
+      expect(logged.mock.calls.some(([message]) => String(message).includes('had no DOCUMENT_ARCHIVED witness'))).toBe(true)
+      expect(reported).toHaveBeenCalled()
+    } finally {
+      aged.mockRestore()
+      reported.mockRestore()
+      logged.mockRestore()
+    }
+  })
+
+  test('…but a document stored a moment ago is not an alarm: the call that stored it is writing it', async () => {
+    const id = await sent()
+    await dropWitness(id)
+    const reported = spyOn(sentry, 'captureException').mockImplementation(() => {})
+    try {
+      await download(adminToken, id)
+      expect(await witnesses(id)).toHaveLength(1)
+      expect(reported).not.toHaveBeenCalled()
+    } finally {
+      reported.mockRestore()
+    }
+  })
+
+  test('a failed look-up of the witness never fails the download — verified bytes are served', async () => {
+    const id = await sent()
+    const lookup = spyOn(auditService, 'isRecorded').mockRejectedValue(new Error('connection reset'))
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const [row] = await stored(id)
+      expect(sha256(await download(customerToken, id))).toBe(row!.sha256)
+      expect(logged.mock.calls.some(([message]) => String(message).includes('could not look up'))).toBe(true)
+    } finally {
+      lookup.mockRestore()
+      logged.mockRestore()
+    }
+  })
+
+  test('🛡️ bytes that fail their hash never get a witness — they are a 500, not a document', async () => {
+    const id = await sent()
+    await dropWitness(id)
+    const [row] = await stored(id)
+    const tampered = new Uint8Array(row!.pdf)
+    tampered[tampered.length - 1] ^= 0xff
+    const find = spyOn(issuedDocumentRepository, 'findIssuedDocument').mockResolvedValue({
+      sha256: row!.sha256,
+      pdf: tampered,
+      createdAt: new Date(Date.now() - 10 * 60_000)
+    })
+    const logged = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect((await asAdmin()('GET', `/invoices/${id}/pdf`)).statusCode).toBe(500)
+      expect(await witnesses(id)).toHaveLength(0)
+    } finally {
+      find.mockRestore()
+      logged.mockRestore()
+    }
+  })
+})
+
+describe('🗄️ the lines of an issued invoice are frozen (migration 20261211090000)', () => {
+  // Many downloads and sends in one file: the per-caller limit and the
+  // customer's daily invoice-email budget are reset for each test.
+  beforeEach(async () => {
+    await clearRateLimits()
+  })
+
+  let issued: string
+  let stillDraft: string
+  class RolledBack extends Error {}
+
+  beforeAll(async () => {
+    issued = await sent()
+    stillDraft = await draft()
+  })
+
+  // As above: every attempt is rolled back whatever happens.
+  const attempt = async (body: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<unknown>) =>
+    prisma
+      .$transaction(async (tx) => {
+        await body(tx)
+        throw new RolledBack()
+      })
+      .catch((e: unknown) => e)
+  const linesOf = (invoiceId: string) => prisma.invoiceItem.findMany({ where: { invoiceId }, orderBy: { id: 'asc' } })
+
+  test('UPDATE of an issued invoice\'s line is refused — description, price, anything', async () => {
+    const before = await linesOf(issued)
+    for (const data of [{ description: 'Något annat' }, { unitPriceOre: 1 }, { quantity: 99 }]) {
+      const refused = await attempt((tx) => tx.invoiceItem.updateMany({ where: { invoiceId: issued }, data }))
+      expect(String(refused)).toContain('cannot change')
+    }
+    expect(await linesOf(issued)).toEqual(before)
+  })
+
+  test('DELETE of an issued invoice\'s line is refused', async () => {
+    const refused = await attempt((tx) => tx.invoiceItem.deleteMany({ where: { invoiceId: issued } }))
+    expect(String(refused)).toContain('cannot change')
+    expect(await linesOf(issued)).toHaveLength(1)
+  })
+
+  test('TRUNCATE is refused', async () => {
+    const refused = await attempt((tx) => tx.$executeRaw`TRUNCATE "InvoiceItem" CASCADE`)
+    expect(String(refused)).toContain('cannot be truncated')
+  })
+
+  test('a draft\'s line cannot be moved onto an issued invoice', async () => {
+    const refused = await attempt((tx) =>
+      tx.invoiceItem.updateMany({ where: { invoiceId: stillDraft }, data: { invoiceId: issued } })
+    )
+    expect(String(refused)).toContain('cannot change')
+  })
+
+  test('a draft\'s lines can still change and go', async () => {
+    expect(await attempt((tx) => tx.invoiceItem.updateMany({ where: { invoiceId: stillDraft }, data: { quantity: 3 } }))).toBeInstanceOf(RolledBack)
+    expect(await attempt((tx) => tx.invoiceItem.deleteMany({ where: { invoiceId: stillDraft } }))).toBeInstanceOf(RolledBack)
+  })
+
+  test('a declared wipe may remove them — the demo\'s reset and the tests\' cleanup', async () => {
+    const declared = await attempt(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('fakturly.archive_wipe', 'on', true)`
+      await tx.invoiceItem.deleteMany({ where: { invoiceId: issued } })
+    })
+    expect(declared).toBeInstanceOf(RolledBack) // allowed — and rolled back
+    expect(await linesOf(issued)).toHaveLength(1)
+  })
+
+  test('INSERT stays allowed: a credit note is issued together with its lines', async () => {
+    const original = await sent()
+    const res = await asAdmin()('POST', `/invoices/${original}/credit-note`)
+    expect(res.statusCode).toBe(201)
+    expect(await linesOf(res.json().creditNote.id)).toHaveLength(1)
+  })
+
+  test('deleting a draft still takes its lines with it (the cascade)', async () => {
+    const id = await draft()
+    expect((await asAdmin()('DELETE', `/invoices/${id}`)).statusCode).toBe(204)
+    expect(await linesOf(id)).toHaveLength(0)
   })
 })

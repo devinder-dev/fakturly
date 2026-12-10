@@ -114,15 +114,17 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 
 ### Deploying multi-tenancy (ADR 56)
 
-The release carries nine migrations, applied on boot in order:
+The release carries eleven migrations, applied on boot in order:
 `20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
 `20261015092148_password_set_at`,
 `20261208140000_credit_note_same_organization`,
 `20261209090000_invoice_seller_snapshot`,
 `20261209120000_seller_safeguards`,
 `20261210090000_issued_invoice_never_draft_again`,
-`20261210100000_issued_documents` and
-`20261210110000_issued_documents_guarded`. **The previous release cannot
+`20261210100000_issued_documents`,
+`20261210110000_issued_documents_guarded`,
+`20261211090000_invoice_items_frozen` and
+`20261211100000_audit_resource_index`. **The previous release cannot
 write to the result.** The container runs
 `prisma migrate deploy` before the new code serves, and Render keeps the old
 instance running until the new one is healthy. Old code meets the new schema
@@ -331,6 +333,36 @@ adds three triggers and widens one; no data changes, no long locks.
   `issued_document_of_issued_invoice` (then `DROP FUNCTION
   "issued_document_no_removal"()` and
   `"issued_document_of_issued_invoice"()`), in a new migration.
+
+**`20261211090000_invoice_items_frozen`** (round 8) adds a trigger on
+`InvoiceItem`; no data changes, no long locks.
+
+- UPDATE and DELETE of a line whose invoice is not a DRAFT are refused, and
+  TRUNCATE always, unless the transaction has run
+  `SET LOCAL fakturly.archive_wipe = 'on'` — the same flag as the archive.
+  INSERT is allowed (a credit note is issued together with its lines).
+- **A code-only rollback** leaves it in place on a deployment with real
+  customers: older code never changes the lines of an issued invoice.
+- **…except on the demo.** The older release's nightly reset deletes every
+  line without declaring a wipe, and would be refused. The rollback
+  migration for a DEMO_MODE deployment drops the trigger (together with
+  emptying the archive, above):
+
+  ```sql
+  DROP TRIGGER "invoice_item_frozen" ON "InvoiceItem";
+  DROP TRIGGER "invoice_item_no_truncate" ON "InvoiceItem";
+  DROP FUNCTION "invoice_item_frozen"();
+  ```
+
+**`20261211100000_audit_resource_index`** (round 8) adds the index
+`AuditLog_resourceId_action_idx`, used to find an archived document's
+`DOCUMENT_ARCHIVED` row on download. A plain `CREATE INDEX` blocks writes to
+`AuditLog` while it builds — milliseconds at demo size. On a large log,
+build it by hand BEFORE deploying, with `CREATE INDEX CONCURRENTLY` under the
+same name, then mark the migration applied
+(`prisma migrate resolve --applied 20261211100000_audit_resource_index`) —
+otherwise its own `CREATE INDEX` finds the index there and fails the boot.
+Harmless to older code; a rollback leaves it.
 
 ## 3. Frontend — Vercel
 
