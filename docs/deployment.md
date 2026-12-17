@@ -90,6 +90,8 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 5. Check: `https://<api>.onrender.com/health/ready` should answer
    `{"status":"ready","database":"up","redis":"up"}`.
 
+**Bun version:** since 2026-12-17 the image and CI pin the same Bun, 1.4.4 (≥ 1.4.3 for BankID, ADR 59; bump `backend/Dockerfile` and `ci.yml` together); rolling back is redeploying the previous image (Render → **Rollback**): no migration, no data change.
+
 > **Free tier caveat:** Render spins a free web service down after 15 minutes
 > without traffic, and the next request takes 30–60 seconds while it wakes.
 > The landing page will feel slow the first time someone opens it. If that

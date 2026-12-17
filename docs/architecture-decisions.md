@@ -1207,6 +1207,10 @@ key outside the database.
 The production image is `oven/bun:1.3-slim` while CI and local run 1.4 —
 so the first guard is load-bearing in production.
 
+**Amended 2026-12-17 — the image and CI are pinned to Bun 1.4.4.** The
+first guard stays: it costs nothing, and it is what still holds if the pin
+is ever rolled back to a 1.3 image.
+
 **Why:** ~100 lines that every RFC vector checks, against a dependency
 (`otplib`) whose defaults we would still have to audit and which is
 stateless, so replay protection would be ours to write anyway. GCM ships in
@@ -1432,6 +1436,12 @@ database, and is wired up in wave 2.
   real thing.
 - Dates to watch: the test RP certificate expires 2029-05-28, and both
   TLS roots expire 2034-12-31.
+
+**Amended 2026-12-17 — the image requirement is met.** `backend/Dockerfile`
+and every `setup-bun` step in CI now pin the same Bun, 1.4.4 (the image by
+digest), so CI tests the runtime production runs and
+`bankid-tls-runtime.test.ts` now runs in CI on the image's Bun version. The
+next Bun bump changes both places together.
 
 ---
 
