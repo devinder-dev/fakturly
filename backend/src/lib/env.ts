@@ -131,6 +131,18 @@ const envSchema = z.object({
   DEMO_MODE: z
     .string()
     .optional()
+    .transform((value) => value === 'true' || value === '1'),
+
+  /**
+   * Lets the demo wipe delete organizations the demo did not seed: a
+   * developer's database full of test companies. Off unless set, so a
+   * `bun run seed:demo` pointed at a shared or real database refuses
+   * instead (ADR 56, round 10). Refused at startup in production, below:
+   * there, nothing may switch the refusal off.
+   */
+  ALLOW_WIPE_UNKNOWN_ORGS: z
+    .string()
+    .optional()
     .transform((value) => value === 'true' || value === '1')
 })
 
@@ -170,6 +182,16 @@ const envSchemaWithProductionRules = envSchema.superRefine((value, ctx) => {
   }
 
   if (value.NODE_ENV !== 'production') return
+
+  // The demo wipe's one opt-out. In production a real company may share
+  // the database (it must not, but the guard exists for when it does).
+  if (value.ALLOW_WIPE_UNKNOWN_ORGS) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['ALLOW_WIPE_UNKNOWN_ORGS'],
+      message: 'ALLOW_WIPE_UNKNOWN_ORGS får aldrig sättas i produktion — demots rensning måste kunna vägra'
+    })
+  }
 
   // In production the frontend is a real, public https origin. The default
   // (localhost) or plain http here means the variable was forgotten, and

@@ -2160,14 +2160,17 @@ phases below say when.
   names the days late), not back-dated to the day after the due date. That
   is what a system switched on today would show, and the SIE export books
   interest on that date.
-- **The wipe guard.** In production (and when a test asks), the wipe first
+- **The wipe guard.** *(Round 10: now on by default everywhere, with an
+  opt-out outside production only — see below.)* In production (and when a
+  test asks), the wipe first
   locks `"Organization"` in EXCLUSIVE mode, counts organizations whose
   orgNumber is not one the demo seeds, and refuses, deleting nothing, if
   there is one. The lock closes the gap between that check and the delete:
   reads go on, but an `org:create` waits until the wipe commits. The error
   gives a count, never the numbers: an organisationsnummer can be a sole
   trader's personnummer. Off outside production, so a developer can reset a
-  database that has test companies in it. *Limit:* the guard trusts the
+  database that has test companies in it *(round 10: no longer — that
+  default is what let a local `seed:demo` wipe a shared database)*. *Limit:* the guard trusts the
   orgNumber; a real tenant must still never live on a `DEMO_MODE`
   deployment. To run the check inside the wipe, the wipe is now an
   interactive transaction (60 s timeout) instead of an array of queries; it
@@ -2181,6 +2184,69 @@ phases below say when.
   every archived PDF; every ledger row dated by what it records; no
   past-dated run in the second company; the guard refusing a stranger and
   letting the demo through; idempotency.
+
+**Round 10 — review of phase 6 (1 medium, 6 low; owner decisions 2026-12-17:
+keep the "Från" column, the final run's interest dated today, the overdue
+count):**
+
+- **The wipe guard is the default everywhere (medium).** It was on in
+  production only, and `NODE_ENV` defaults to development: a
+  `bun run seed:demo` pointed at a shared or real database (it has been run
+  against Supabase before) wiped every company without a word. Now the wipe
+  refuses any organization the demo did not seed, in every environment,
+  unless told otherwise — and only outside production can it be:
+  `ALLOW_WIPE_UNKNOWN_ORGS=1` (a developer's database of test companies) or
+  the option `allowUnknownOrganizations` (the demo-seed test, on a database
+  other test files share). `env.ts` refuses to start in production with the
+  flag set, and the rule itself ignores both there. The rules live in
+  `src/demo/guard.ts`, with no imports, so `org:create` and a unit test read
+  them without loading the seed. Tested: `resetDemoData(now)` with no
+  options refuses a stranger; the reviewer's mutant (the old default) fails
+  two tests.
+- **The lock is tested (low).** A second connection holds a company's
+  INSERT open; the wipe starts; the test asks `pg_stat_activity` whether
+  the wipe is waiting on a lock with `LOCK TABLE "Organization"` — which
+  only the lock makes it do. Then the insert commits, and the waiting wipe
+  counts the company and refuses. The race itself (a commit in the
+  milliseconds between count and delete) is not hit on purpose: the test
+  proves the wipe cannot be in that gap at all. Without the lock the wipe
+  never waits, so the reviewer's mutant now fails.
+- **Accepted: the lock can end in a deadlock error.** A request that holds
+  a row lock the wipe will need, and then waits for `"Organization"` (any
+  insert whose foreign key points at an organization does), deadlocks with
+  the wipe; PostgreSQL ends one of them with an error. Either way the
+  failure is loud — a 500 for one request, or a failed 03:00 reset that
+  runs again the next night — and it needs a request in the very second of
+  the reset.
+- **`org:create` refuses the demo's numbers (low)**, after the schema has
+  normalised them: an organization the operator creates is real, and with
+  a demo number it would count as demo and be wiped. Found on the way:
+  `org:create` and `org:rename` never exited — the organization service
+  opens Redis at import and only Prisma was closed. Both now close both.
+- **The append-only scan reads whole files (low)**, in `src/` and
+  `prisma/*.ts`, so a call or SQL split over lines is caught. Comments are
+  blanked at the places the TypeScript parser says are comments — a regex
+  cannot tell `//` in a comment from `//` in a URL. *Rejected:* the
+  compiler's printer with `removeComments`, which re-quotes strings: `'…
+  "Transaction"'` came out as `"… \"Transaction\""` and the SQL pattern
+  silently stopped matching — the self-check caught it.
+- **Settings (low):** tests that a failed save keeps both the baseline and
+  the draft (the retry sends the same change), and that the stale note
+  clears when the live data returns to the baseline.
+- **Due-date tests (low):** each zone switch is now proved (the offset of a
+  fixed instant must be the zone's) — and it does take effect in Vitest's
+  worker. The proof exposed a subtler gap: the function's formatter is
+  built once, at module load, so switching zones afterwards was too late,
+  and a mutant without `timeZone` survived on a machine in Stockholm. Each
+  zone now loads the module afresh, as a browser there would. The date is
+  read with `formatToParts`, by part type, not by splitting sv-SE's text.
+- **Checked, not a problem:** the live demo's data sits in the placeholder
+  organization from phase 1, which `tenant_scoped_data` renumbered to
+  `559123-4561` — the demo's own — so the guard lets the nightly reset
+  through after the deploy. The other side of it: a real deployment
+  migrated from before tenancy carries that number too, so the guard would
+  take it for the demo, and its invoices print it. `docs/deployment.md` now
+  says to set the real number before deploying.
 
 **Ready to deploy as one release:** phases 1–6 are done. The tenancy
 migrations and the deployment steps are in `docs/deployment.md`. No deploy

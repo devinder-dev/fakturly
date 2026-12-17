@@ -179,6 +179,51 @@ describe('SettingsPage', () => {
     expect(screen.queryByText(/Uppgifterna har ändrats sedan du öppnade sidan/)).not.toBeInTheDocument()
   })
 
+  test('a failed save keeps the baseline AND the draft — the next try sends the same change', async () => {
+    // The first PATCH fails (the server is down a moment); the second works.
+    let calls = 0
+    const { patches } = renderSettings({
+      patch: (body) =>
+        ++calls === 1
+          ? apiError(503, 'SERVICE_UNAVAILABLE', 'Tjänsten är inte tillgänglig just nu')
+          : json(200, { organization: { ...ORGANIZATION, ...body, updatedAt: 'later' } })
+    })
+    const address = await screen.findByLabelText('Adress')
+    await waitFor(() => expect(address).toBeEnabled())
+    await userEvent.clear(address)
+    await userEvent.type(address, 'Lilla torget 3, 411 18 Göteborg')
+    await userEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Tjänsten är inte tillgänglig just nu')
+    // The edit is still there, and still counts as an edit: nothing was
+    // stored, so the baseline must not have moved to it.
+    expect(address).toHaveValue('Lilla torget 3, 411 18 Göteborg')
+    expect(screen.getByRole('button', { name: 'Spara ändringar' })).toBeEnabled()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }))
+    await waitFor(() =>
+      expect(patches).toEqual([{ address: 'Lilla torget 3, 411 18 Göteborg' }, { address: 'Lilla torget 3, 411 18 Göteborg' }])
+    )
+    expect(await screen.findByText('Sparat.')).toBeInTheDocument()
+  })
+
+  test('the stale note clears when the live data returns to what the form was filled from', async () => {
+    const { client, serve } = renderSettings()
+    const address = await screen.findByLabelText('Adress')
+    await waitFor(() => expect(address).toBeEnabled())
+    const note = /Uppgifterna har ändrats sedan du öppnade sidan/
+
+    serve({ ...ORGANIZATION, bankgiro: '5402-9681', updatedAt: '2026-12-10T09:00:00.000Z' })
+    await client.refetchQueries({ queryKey: ORGANIZATION_KEY })
+    expect(await screen.findByText(note)).toBeInTheDocument()
+
+    // The other admin changes it back: same fields as the baseline again
+    // (a newer updatedAt, which the form does not show).
+    serve({ ...ORGANIZATION, updatedAt: '2026-12-10T09:05:00.000Z' })
+    await client.refetchQueries({ queryKey: ORGANIZATION_KEY })
+    await waitFor(() => expect(screen.queryByText(note)).not.toBeInTheDocument())
+  })
+
   test('🔒 in the demo the whole page is read-only, says why, and never sends a PATCH', async () => {
     const { patches } = renderSettings({ demo: true })
     expect(await screen.findByText(/I demon kan företagsuppgifterna inte ändras/)).toBeInTheDocument()

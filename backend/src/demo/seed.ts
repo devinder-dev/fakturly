@@ -10,9 +10,11 @@
 // Four properties keep that safe:
 //
 //   1. It refuses to run in production unless DEMO_MODE is explicitly on.
-//   2. In production it also refuses while any organization exists that the
-//      demo did not seed: a real tenant on a DEMO_MODE deployment would
-//      otherwise be wiped at 03:00 (ADR 56, phase 6).
+//   2. It refuses while any organization exists that the demo did not seed
+//      (guard.ts) — everywhere, by default (round 10). A real tenant on a
+//      DEMO_MODE deployment, or a `seed:demo` a developer points at a
+//      shared database, would otherwise wipe a real company. Outside
+//      production only, a developer may opt out explicitly.
 //   3. It deletes EVERYTHING or nothing. There is no "delete this invoice"
 //      entry point here that a future feature could quietly reuse.
 //   4. It lives in its own folder, not in services/ or repositories/, so
@@ -46,6 +48,9 @@ import * as organizationService from '../services/organization.service.ts'
 import { createOrganizationSchema } from '../validators/organization.validator.ts'
 import { runOverdueCheck } from '../services/overdue.service.ts'
 import { REMINDER_FEE_ORE } from '../lib/money.ts'
+import { DEMO_ORG_NUMBER, DEMO_ORG_NUMBERS, mayWipeUnknownOrganizations } from './guard.ts'
+
+export { DEMO_ORG_NUMBERS }
 
 // ─────────────────────────────────────────────────────────────
 // The companies and the accounts a visitor may log in with
@@ -163,7 +168,7 @@ const FAKTURLY_DEMO_ORGANIZATION: DemoOrganization = {
   // demo looks unchanged.
   details: {
     name: FAKTURLY_DEMO,
-    orgNumber: '559123-4561',
+    orgNumber: DEMO_ORG_NUMBER.fakturlyDemo,
     vatNumber: 'SE559123456101',
     address: 'Sveavägen 1, 111 57 Stockholm',
     email: 'faktura@fakturly.se'
@@ -219,7 +224,7 @@ const FAKTURLY_DEMO_ORGANIZATION: DemoOrganization = {
 const BERGSTROM_ORGANIZATION: DemoOrganization = {
   details: {
     name: BERGSTROM,
-    orgNumber: '559214-8067',
+    orgNumber: DEMO_ORG_NUMBER.bergstrom,
     vatNumber: 'SE559214806701',
     address: 'Kungsgatan 44, 411 19 Göteborg',
     email: 'ekonomi@bergstromkonsult.example.se'
@@ -246,12 +251,6 @@ const BERGSTROM_ORGANIZATION: DemoOrganization = {
 
 /** In seeding order. Only the first may run the overdue job in the past. */
 const DEMO_ORGANIZATIONS: readonly DemoOrganization[] = [FAKTURLY_DEMO_ORGANIZATION, BERGSTROM_ORGANIZATION]
-
-/**
- * The organisationsnummer the demo seeds — in production, the only ones its
- * wipe may delete.
- */
-export const DEMO_ORG_NUMBERS: readonly string[] = DEMO_ORGANIZATIONS.map((demo) => demo.details.orgNumber)
 
 /**
  * Would this scenario run the nightly overdue job on a date in the past?
@@ -314,12 +313,13 @@ const DAY_MS = 24 * 60 * 60 * 1000
  * whose output depends on a hidden clock cannot be tested, and "what does the
  * dashboard look like on the 1st of a month" is a question worth answering.
  *
- * `refuseUnknownOrganizations` can only turn the production guard ON
- * (tests use it); in production it is on whatever is passed.
+ * `allowUnknownOrganizations` lets the wipe delete organizations the demo
+ * did not seed — outside production only (guard.ts); the tests use it on a
+ * database other test files share. Without it, the wipe refuses them.
  */
 export async function resetDemoData(
   now: Date = new Date(),
-  options: { refuseUnknownOrganizations?: boolean } = {}
+  options: { allowUnknownOrganizations?: boolean } = {}
 ): Promise<DemoSummary> {
   if (isProduction && !env.DEMO_MODE) {
     throw new Error(
@@ -328,7 +328,12 @@ export async function resetDemoData(
   }
   assertStoryFits()
 
-  await wipeEverything({ refuseUnknownOrganizations: isProduction || options.refuseUnknownOrganizations === true })
+  const mayWipeUnknown = mayWipeUnknownOrganizations({
+    production: isProduction,
+    allowUnknownOrganizations: options.allowUnknownOrganizations,
+    envFlag: env.ALLOW_WIPE_UNKNOWN_ORGS
+  })
+  await wipeEverything({ refuseUnknownOrganizations: !mayWipeUnknown })
 
   const seeded: SeededOrganization[] = []
   for (const demo of DEMO_ORGANIZATIONS) {
@@ -530,12 +535,18 @@ async function seedOrganization(demo: DemoOrganization, now: Date): Promise<Seed
 /**
  * Deletes every row in every table, in foreign-key order.
  *
- * With `refuseUnknownOrganizations` (always, in production), it first makes
- * sure every organization is one the demo seeds, and deletes nothing if
- * not. The check runs in the wipe's own transaction, with "Organization"
- * locked against inserts, so a company created by `org:create` a moment
- * earlier cannot slip in between the check and the delete. It refuses with
- * a count, never the numbers: an organisationsnummer can be a person's.
+ * With `refuseUnknownOrganizations` (the default; always, in production),
+ * it first makes sure every organization is one the demo seeds, and deletes
+ * nothing if not. The check runs in the wipe's own transaction, with
+ * "Organization" locked against inserts, so a company created by
+ * `org:create` a moment earlier cannot slip in between the check and the
+ * delete. It refuses with a count, never the numbers: an
+ * organisationsnummer can be a person's.
+ *
+ * The lock has a price, accepted (ADR 56, round 10): a request that already
+ * holds a row lock the wipe needs, and then waits for "Organization", is a
+ * deadlock. PostgreSQL ends one of the two with an error — loud, and the
+ * reset runs again the next night.
  *
  * Also clears the Redis keys that hold login state — rate-limit counters,
  * failed-attempt counts, revoked tokens — so a demo account that a visitor
@@ -553,7 +564,8 @@ async function wipeEverything({ refuseUnknownOrganizations }: { refuseUnknownOrg
         if (unknown > 0) {
           throw new Error(
             `Refusing to wipe: ${unknown} organization(s) exist that the demo did not seed. ` +
-              'A real tenant must never live on a DEMO_MODE deployment (ADR 56).'
+              'A real tenant must never live on a DEMO_MODE deployment (ADR 56).' +
+              (isProduction ? '' : ' On a development database of test companies, ALLOW_WIPE_UNKNOWN_ORGS=1 wipes them anyway.')
           )
         }
       }

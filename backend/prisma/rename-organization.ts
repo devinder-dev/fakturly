@@ -19,6 +19,7 @@ import 'dotenv/config'
 import { parseArgs } from 'node:util'
 import { ZodError } from 'zod'
 import { prisma } from '../src/lib/prisma.ts'
+import { redis } from '../src/lib/redis.ts'
 import { renameOrganization } from '../src/services/organization.service.ts'
 import { AppError } from '../src/lib/errors.ts'
 
@@ -53,5 +54,9 @@ main()
     process.exitCode = 1
   })
   .finally(async () => {
+    // Both connections, or the command never exits: the organization
+    // service's send limits open Redis at import (round 10 found the
+    // command hanging after its output, success or failure).
     await prisma.$disconnect()
+    await redis.quit()
   })

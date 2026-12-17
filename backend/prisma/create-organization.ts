@@ -21,9 +21,11 @@ import 'dotenv/config'
 import { parseArgs } from 'node:util'
 import { ZodError } from 'zod'
 import { prisma } from '../src/lib/prisma.ts'
+import { redis } from '../src/lib/redis.ts'
 import { createOrganizationSchema } from '../src/validators/organization.validator.ts'
 import { createOrganization } from '../src/services/organization.service.ts'
 import { AppError } from '../src/lib/errors.ts'
+import { isDemoOrgNumber } from '../src/demo/guard.ts'
 
 async function main() {
   const { values } = parseArgs({
@@ -59,6 +61,14 @@ async function main() {
       : {})
   })
 
+  // The demo's numbers are the demo's (round 10). A company created here
+  // is a real one; with a demo number it would count as demo, and a
+  // DEMO_MODE deployment would wipe it at 03:00 without refusing. Checked
+  // after the schema, which normalises "5591234561" to "559123-4561".
+  if (isDemoOrgNumber(input.orgNumber)) {
+    throw new Error('That organisationsnummer belongs to the demo dataset; a real organization cannot use it.')
+  }
+
   const organization = await createOrganization(input)
 
   // Name and id only. The organisationsnummer is not echoed: for an
@@ -88,5 +98,9 @@ main()
     process.exitCode = 1
   })
   .finally(async () => {
+    // Both connections, or the command never exits: the organization
+    // service's send limits open Redis at import (round 10 found the
+    // command hanging after its output, success or failure).
     await prisma.$disconnect()
+    await redis.quit()
   })

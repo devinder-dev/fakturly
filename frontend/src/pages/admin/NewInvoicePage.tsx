@@ -312,11 +312,22 @@ export function NewInvoicePage() {
  * Two steps: find today's DATE in Stockholm, then add whole days to that
  * date in UTC. UTC has no daylight-saving jumps, so "+30 days" is always 30
  * calendar days, whatever clocks did in between.
+ *
+ * The date is read with formatToParts, by part TYPE, not by splitting a
+ * formatted string: "2026-12-10" is how sv-SE happens to print a date
+ * today, and a locale's format is the browser's ICU data to change, not a
+ * contract (round 10).
  */
 export function defaultDueDate(termsDays: number, now = new Date()): string {
-  const [year, month, day] = now
-    .toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })
-    .split('-')
-    .map(Number)
-  return new Date(Date.UTC(year, month - 1, day + termsDays)).toISOString().slice(0, 10)
+  const parts = STOCKHOLM_CALENDAR.formatToParts(now)
+  const part = (type: 'year' | 'month' | 'day') => Number(parts.find((p) => p.type === type)?.value)
+  return new Date(Date.UTC(part('year'), part('month') - 1, part('day') + termsDays)).toISOString().slice(0, 10)
 }
+
+/** Stockholm's calendar date. en-US only for its plain 0–9 digits. */
+const STOCKHOLM_CALENDAR = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Europe/Stockholm',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric'
+})

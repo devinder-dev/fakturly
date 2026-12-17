@@ -12,6 +12,7 @@
 // the whole table would pass for two halves that are each wrong.
 
 import { describe, test, expect, beforeAll } from 'bun:test'
+import { randomInt } from 'node:crypto'
 import { resetDemoData, DEMO_ACCOUNTS, DEMO_ORG_NUMBERS } from '../../src/demo/seed.ts'
 import {
   prisma,
@@ -52,7 +53,10 @@ describe.skipIf(!allowed)('resetDemoData', () => {
   let summary: Summary
 
   beforeAll(async () => {
-    summary = await resetDemoData(NOW)
+    // The opt-out: this database is shared with every other test file, and
+    // a company one of them left behind must not stop the run. Refusing is
+    // the default, and is tested below.
+    summary = await resetDemoData(NOW, { allowUnknownOrganizations: true })
   })
 
   test('🏢 two companies, in seeding order, and nothing else', async () => {
@@ -326,11 +330,14 @@ describe.skipIf(!allowed)('resetDemoData', () => {
     expect(await prisma.issuedDocument.count({ where: { invoiceId: issued.id } })).toBe(1)
   })
 
-  test('🛡️ the production guard refuses to wipe a company the demo did not seed — and deletes nothing', async () => {
+  test('🛡️ by DEFAULT — no options, any environment — the wipe refuses a company the demo did not seed, and deletes nothing', async () => {
+    // Round 10: the guard used to be on in production only, and NODE_ENV
+    // defaults to development — so a `seed:demo` pointed at a shared
+    // database wiped it. No options here: this is the default.
     const stranger = await createTestOrganization('Riktig Kund AB')
     try {
       const before = await prisma.invoice.count()
-      const failure = await resetDemoData(NOW, { refuseUnknownOrganizations: true }).catch((error: unknown) => error)
+      const failure = await resetDemoData(NOW).catch((error: unknown) => error)
       expect(failure).toBeInstanceOf(Error)
       expect((failure as Error).message).toContain('Refusing to wipe: 1 organization(s)')
       // A count, never the number: an organisationsnummer can be a person's.
@@ -344,9 +351,74 @@ describe.skipIf(!allowed)('resetDemoData', () => {
     }
   })
 
-  test('is idempotent — running twice gives the same dataset, guard on', async () => {
+  test('outside production, the explicit opt-out wipes a stranger as well', async () => {
+    const stranger = await createTestOrganization('Kvarglömt Testbolag AB')
+    const again = await resetDemoData(NOW, { allowUnknownOrganizations: true })
+    expect(again).toEqual(summary)
+    expect(await prisma.organization.count({ where: { id: stranger.id } })).toBe(0)
+  })
+
+  test('🔒 the wipe locks "Organization": a company created meanwhile waits for it, then is counted — never deleted unseen', async () => {
+    // Without the lock, the check and the delete are two statements with a
+    // gap between them: a company committed in that gap is deleted without
+    // ever being counted. The race is a matter of milliseconds, so the test
+    // does not try to hit it. It holds a company's INSERT open on a second
+    // connection, starts the wipe, and asks PostgreSQL whether the wipe is
+    // WAITING for that insert — which only the lock makes it do. Without
+    // the lock the wipe never waits: it counts (the uncommitted company is
+    // invisible), deletes, and carries on.
+    const orgNumber = `${randomInt(100_000, 1_000_000)}-${randomInt(1000, 10_000)}`
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    let markInserted!: (id: string) => void
+    const inserted = new Promise<string>((resolve) => (markInserted = resolve))
+
+    const holder = prisma.$transaction(
+      async (tx) => {
+        const organization = await tx.organization.create({
+          data: { name: 'Mitt i rensningen AB', orgNumber, address: 'Testgatan 1, 111 11 Stockholm', email: 'faktura@mitt.example.se' },
+          select: { id: true }
+        })
+        markInserted(organization.id)
+        await held
+      },
+      { timeout: 30_000 }
+    )
+    const strangerId = await inserted
+
+    const reset = resetDemoData(NOW).then(
+      () => 'wiped',
+      (error: Error) => error.message
+    )
+
+    let waited = false
+    for (let attempt = 0; attempt < 100 && !waited; attempt += 1) {
+      const rows = await prisma.$queryRaw<Array<{ waiting: bigint }>>`
+        SELECT COUNT(*) AS waiting FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND query ILIKE 'LOCK TABLE "Organization"%'
+      `
+      waited = Number(rows[0]!.waiting) > 0
+      if (!waited) await Bun.sleep(20)
+    }
+
+    release()
+    await holder
+    const outcome = await reset
+    try {
+      expect(waited).toBe(true)
+      // Once the company is committed, the waiting wipe sees it — and refuses.
+      expect(outcome).toContain('Refusing to wipe: 1 organization(s)')
+      expect(await prisma.organization.count({ where: { id: strangerId } })).toBe(1)
+    } finally {
+      await cleanupOrganizations([strangerId])
+    }
+  })
+
+  test('is idempotent — running twice gives the same dataset, guard on by default', async () => {
     // With only the demo's own companies present, the guard lets it through.
-    const again = await resetDemoData(NOW, { refuseUnknownOrganizations: true })
+    const again = await resetDemoData(NOW)
     expect(again).toEqual(summary)
     expect(await prisma.invoice.count()).toBe(summary.invoices)
     expect(await prisma.user.count()).toBe(summary.users)

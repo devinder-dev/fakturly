@@ -20,7 +20,8 @@ const BASE: Record<string, string> = {
   STRIPE_SECRET_KEY: 'sk_test_abc',
   STRIPE_WEBHOOK_SECRET: 'whsec_abc',
   RESEND_API_KEY: 're_abc',
-  DEMO_MODE: 'false'
+  DEMO_MODE: 'false',
+  ALLOW_WIPE_UNKNOWN_ORGS: 'false'
 }
 
 function boot(overrides: Record<string, string>): { ok: boolean; output: string; frontendUrl?: string } {
@@ -47,6 +48,14 @@ describe('startup rules', () => {
     const result = boot({ DEMO_MODE: 'true', STRIPE_SECRET_KEY: 'sk_live_abc' })
     expect(result.ok).toBe(false)
     expect(result.output).toContain('live-nyckel')
+  })
+
+  test('🛡️ the demo wipe\'s opt-out is refused in production — nothing there may switch the guard off', () => {
+    const result = boot({ ALLOW_WIPE_UNKNOWN_ORGS: '1' })
+    expect(result.ok).toBe(false)
+    expect(result.output).toContain('ALLOW_WIPE_UNKNOWN_ORGS får aldrig sättas i produktion')
+    // …while outside production it boots: that is where it is for.
+    expect(boot({ ALLOW_WIPE_UNKNOWN_ORGS: '1', NODE_ENV: 'development' }).ok).toBe(true)
   })
 
   test('DEMO_MODE with a live restricted key is refused too', () => {

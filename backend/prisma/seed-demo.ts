@@ -8,7 +8,11 @@
 //
 // It WIPES the database first. That is the point in the demo and on a
 // developer's machine, and exactly why src/demo/seed.ts refuses to run in
-// production without DEMO_MODE.
+// production without DEMO_MODE — and refuses anywhere while the database
+// holds a company the demo did not seed. On a local database full of test
+// companies, and never in production:
+//
+//   ALLOW_WIPE_UNKNOWN_ORGS=1 bun run seed:demo
 
 import 'dotenv/config'
 import { prisma } from '../src/lib/prisma.ts'

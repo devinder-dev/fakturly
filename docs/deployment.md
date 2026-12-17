@@ -12,13 +12,19 @@ The demo deployment runs with `DEMO_MODE=true`, which publishes the demo
 logins at `GET /demo` and rebuilds the dataset every night at 03:00. A real
 deployment leaves it off — the route then does not exist at all.
 
-The rebuild deletes every organization's data. In production it first
-checks that every organization is one the demo seeds (by organisationsnummer:
-Fakturly Demo AB `559123-4561`, Bergström Konsult AB `559214-8067`), and if
-one is not, it refuses and deletes nothing. The log says
-`[demo-reset] job failed … Refusing to wipe: 1 organization(s) exist that
-the demo did not seed`. That is a backstop, not permission: a real company
-never belongs on a `DEMO_MODE` deployment.
+The rebuild deletes every organization's data. It first checks that every
+organization is one the demo seeds (by organisationsnummer: Fakturly Demo AB
+`559123-4561`, Bergström Konsult AB `559214-8067`), and if one is not, it
+refuses and deletes nothing — in every environment, `bun run seed:demo`
+included. The log says `[demo-reset] job failed … Refusing to wipe: 1
+organization(s) exist that the demo did not seed`. That is a backstop, not
+permission: a real company never belongs on a `DEMO_MODE` deployment.
+
+On a development database full of test companies,
+`ALLOW_WIPE_UNKNOWN_ORGS=1 bun run seed:demo` wipes them anyway. Never set
+it on a server: with `NODE_ENV=production` the API refuses to start with it,
+and `org:create` refuses the demo's two numbers, so a company an operator
+creates is never taken for the demo.
 
 ---
 
@@ -235,9 +241,11 @@ current for every invoice).
   organization, and before multi-tenancy every invoice belonged to the one
   placeholder organization, created from `env.ts`'s defaults. That is what
   the PDFs printed unless `COMPANY_*` was set on the host. If it was, update
-  the placeholder row (`name`, `address`, `email`, `vatNumber`, `bankgiro`)
-  to those values **before** deploying, or the backfilled invoices will name
-  the placeholder company. `render.yaml` sets none of them; check the
+  the placeholder row (`name`, `orgNumber`, `address`, `email`, `vatNumber`,
+  `bankgiro`) to those values **before** deploying, or the backfilled
+  invoices will name the placeholder company. The `orgNumber` above all:
+  the placeholder carries `559123-4561`, the demo company's number, so the
+  demo wipe's guard would take the real company for the demo. `render.yaml` sets none of them; check the
   service's environment in the Render dashboard all the same.
 - **After deploying, remove `COMPANY_*` from the host.** The code no longer
   reads them; each organization edits its own details with
