@@ -17,6 +17,7 @@ function invoice(overrides: Partial<Invoice> = {}): Invoice {
     status: 'SENT',
     type: 'INVOICE',
     currency: 'SEK',
+    seller: { id: 'org-1', name: 'Testbolaget AB' },
     creditsInvoice: null,
     creditNotes: [],
     netTotalOre: 100_000,

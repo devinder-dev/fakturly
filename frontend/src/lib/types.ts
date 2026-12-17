@@ -110,6 +110,12 @@ export type Invoice = {
   status: InvoiceStatus
   type: InvoiceType
   currency: string
+  /**
+   * Who issued it. A customer of two sellers sees both sellers' invoices in
+   * one list, and both series start at 0001 — the number alone does not
+   * say whose invoice it is (ADR 56).
+   */
+  seller: { id: string; name: string }
 
   /** Set on a credit note: the invoice it cancels. */
   creditsInvoice: InvoiceReference | null
@@ -204,6 +210,8 @@ export type DemoAccount = {
   email: string
   password: string
   label: string
+  /** Staff only: the demo company this admin belongs to. */
+  organization?: string
 }
 
 export type DemoResponse = {

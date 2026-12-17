@@ -4,6 +4,10 @@
 // (it is only registered under DEMO_MODE), so the request 404s and this
 // component renders nothing at all. The frontend has no demo flag of its own
 // to keep in sync — the API decides.
+//
+// Two demo companies since phase 6 (ADR 56), so two admin buttons: each
+// names its company. "Som administratör" twice would be two buttons a
+// visitor cannot tell apart — and that a screen reader reads out alike.
 
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
@@ -38,6 +42,8 @@ export function DemoLogins({ className = '', tone = 'light' }: { className?: str
   const [error, setError] = useState<string | null>(null)
 
   if (!demo.data) return null
+  const accounts = demo.data.accounts
+  const companies = accounts.filter((account) => account.organization).length
 
   async function signIn(account: DemoAccount) {
     setBusy(account.email)
@@ -56,8 +62,10 @@ export function DemoLogins({ className = '', tone = 'light' }: { className?: str
       <p className={`mb-3 text-xs font-semibold uppercase tracking-wider ${tone === 'dark' ? 'text-slate-400' : 'text-slate-500'}`}>
         Prova demot
       </p>
-      <div className="grid gap-2 sm:grid-cols-2">
-        {demo.data.accounts.map((account, index) => (
+      {/* Side by side while there are two; stacked once the company names
+          make the labels long. */}
+      <div className={`grid gap-2 ${accounts.length > 2 ? '' : 'sm:grid-cols-2'}`}>
+        {accounts.map((account, index) => (
           <Button
             key={account.email}
             // On the dark hero the first button is the bright one.
@@ -67,7 +75,7 @@ export function DemoLogins({ className = '', tone = 'light' }: { className?: str
             disabled={busy !== null}
             className="w-full"
           >
-            {account.role === 'ADMIN' ? 'Som administratör' : 'Som kund'}
+            {buttonText(account)}
           </Button>
         ))}
       </div>
@@ -77,8 +85,15 @@ export function DemoLogins({ className = '', tone = 'light' }: { className?: str
         </p>
       )}
       <p className={`mt-3 text-xs ${tone === 'dark' ? 'text-slate-500' : 'text-slate-500'}`}>
+        {companies > 1 && 'Två företag: varje administratör ser bara sitt eget, och kunden handlar av båda. '}
         Inget konto behövs. Demodata återställs varje natt kl 03:00.
       </p>
     </div>
   )
+}
+
+/** The button's whole text — and so its accessible name, one string. */
+export function buttonText(account: DemoAccount): string {
+  if (account.role !== 'ADMIN') return 'Som kund'
+  return account.organization ? `Som administratör – ${account.organization}` : 'Som administratör'
 }

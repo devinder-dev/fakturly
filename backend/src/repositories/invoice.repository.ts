@@ -258,7 +258,11 @@ async function buyerSnapshot(tx: Prisma.TransactionClient, organizationId: strin
 
 export async function markSent(
   organizationId: string,
-  id: string
+  id: string,
+  // The moment of sending: the invoice's sentAt and its ledger row's date.
+  // Now, for every route; only the demo seed passes a past date, so that
+  // its rows are created with their date rather than edited afterwards.
+  sentAt: Date = new Date()
 ): Promise<InvoiceRecord | null> {
   return prisma.$transaction(async (tx) => {
     // Whose invoice is it? Scoped like every read here: another
@@ -277,7 +281,7 @@ export async function markSent(
     // one row between them.
     const updated = await tx.invoice.updateMany({
       where: { id, organizationId, status: 'DRAFT' },
-      data: { status: 'SENT', sentAt: new Date(), ...(await sellerSnapshot(tx, organizationId)), ...buyer }
+      data: { status: 'SENT', sentAt, ...(await sellerSnapshot(tx, organizationId)), ...buyer }
     })
 
     // Zero rows: someone else sent it first, or it is no longer a draft.
@@ -298,7 +302,8 @@ export async function markSent(
         // Gross: what the client actually owes, VAT included.
         amountOre: invoice.grossTotalOre,
         currency: invoice.currency,
-        description: `Faktura ${invoice.invoiceNumber} utfärdad`
+        description: `Faktura ${invoice.invoiceNumber} utfärdad`,
+        createdAt: sentAt
       }
     })
 
@@ -450,9 +455,10 @@ async function pageOfInvoices(
 export async function markPaid(
   organizationId: string,
   id: string,
-  payment: { stripePaymentId: string; amountOre: number }
+  payment: { stripePaymentId: string; amountOre: number },
+  paidAt: Date = new Date()
 ): Promise<InvoiceRecord | null> {
-  return prisma.$transaction((tx) => markPaidWithin(tx, organizationId, id, payment))
+  return prisma.$transaction((tx) => markPaidWithin(tx, organizationId, id, payment, paidAt))
 }
 
 /**
@@ -464,7 +470,10 @@ export async function markPaidWithin(
   tx: Prisma.TransactionClient,
   organizationId: string,
   id: string,
-  payment: { stripePaymentId: string; amountOre: number }
+  payment: { stripePaymentId: string; amountOre: number },
+  // When the money arrived: paidAt and the ledger row's date. Now, for the
+  // webhook; the demo seed passes its story's date (see markSent).
+  paidAt: Date = new Date()
 ): Promise<InvoiceRecord | null> {
   {
     const updated = await tx.invoice.updateMany({
@@ -473,7 +482,7 @@ export async function markPaidWithin(
       where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
       data: {
         status: 'PAID',
-        paidAt: new Date(),
+        paidAt,
         stripePaymentId: payment.stripePaymentId
       }
     })
@@ -495,7 +504,8 @@ export async function markPaidWithin(
         // discrepancy is the finding, and hiding it would be the bug.
         amountOre: payment.amountOre,
         currency: invoice.currency,
-        description: `Betalning mottagen för faktura ${invoice.invoiceNumber}`
+        description: `Betalning mottagen för faktura ${invoice.invoiceNumber}`,
+        createdAt: paidAt
       }
     })
 
@@ -649,6 +659,7 @@ export async function createCreditNote(
         status: 'SENT',
         issueDate: data.issuedAt,
         sentAt: data.issuedAt,
+        createdAt: data.issuedAt,
         // Nothing is due on a credit note, but the column is required; the
         // issue date says "settled now" and keeps it out of any overdue logic.
         dueDate: data.issuedAt,
@@ -671,7 +682,10 @@ export async function createCreditNote(
         type: 'CREDIT_NOTE_ISSUED',
         amountOre: data.grossTotalOre, // already negative
         currency: data.currency,
-        description: `Krediterad genom kreditfaktura ${data.creditNoteNumber}`
+        description: `Krediterad genom kreditfaktura ${data.creditNoteNumber}`,
+        // Every row of this credit note carries its date — now, or the
+        // demo's past (issuedAt) — instead of being re-dated afterwards.
+        createdAt: data.issuedAt
       }
     })
 
@@ -683,7 +697,8 @@ export async function createCreditNote(
           type: 'LATE_FEE_WAIVED',
           amountOre: -before.lateFeeOre,
           currency: data.currency,
-          description: `Dröjsmålsränta avskriven — faktura ${before.invoiceNumber} krediterad`
+          description: `Dröjsmålsränta avskriven — faktura ${before.invoiceNumber} krediterad`,
+          createdAt: data.issuedAt
         }
       })
     }
@@ -696,7 +711,8 @@ export async function createCreditNote(
           type: 'REMINDER_FEE_WAIVED',
           amountOre: -before.reminderFeeOre,
           currency: data.currency,
-          description: `Påminnelseavgift avskriven — faktura ${before.invoiceNumber} krediterad`
+          description: `Påminnelseavgift avskriven — faktura ${before.invoiceNumber} krediterad`,
+          createdAt: data.issuedAt
         }
       })
     }
@@ -777,7 +793,9 @@ export async function chargeReminderFee(
         type: 'REMINDER_FEE_ADDED',
         amountOre: feeOre,
         currency: invoice.currency,
-        description: `Påminnelseavgift enligt lag (1981:739), faktura ${invoice.invoiceNumber}`
+        description: `Påminnelseavgift enligt lag (1981:739), faktura ${invoice.invoiceNumber}`,
+        // The reminder's moment, like reminderSentAt above.
+        createdAt: sentAt
       }
     })
 

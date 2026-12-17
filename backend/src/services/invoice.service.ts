@@ -240,7 +240,12 @@ export function canTransition(from: InvoiceStatus, to: InvoiceStatus): boolean {
 export async function sendInvoice(
   invoiceId: string,
   actor: Actor,
-  context: RequestContext = {}
+  context: RequestContext = {},
+  // When the invoice is sent. Now, always, for every route: no request can
+  // pass it. The demo seed alone dates its history in the past — here, so
+  // the ledger row is created with that date instead of edited later
+  // (Transaction is append-only), like issueCreditNote's issuedAt.
+  sentAt: Date = new Date()
 ): Promise<InvoiceRecord> {
   const invoice = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
   if (!invoice) {
@@ -266,7 +271,7 @@ export async function sendInvoice(
   // Status change and ledger entry in one transaction. The expected status is
   // in the WHERE clause, so two concurrent sends cannot both succeed — the
   // second matches no rows and gets the conflict error below.
-  const updated = await invoiceRepository.markSent(actor.organizationId, invoiceId)
+  const updated = await invoiceRepository.markSent(actor.organizationId, invoiceId, sentAt)
 
   if (!updated) {
     throw new BusinessRuleError('Fakturan ändrades av någon annan. Försök igen.')

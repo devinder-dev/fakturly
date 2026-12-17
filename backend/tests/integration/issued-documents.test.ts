@@ -429,7 +429,7 @@ describe('📜 src/ has no update and no delete of IssuedDocument', () => {
     /DELETE\s+FROM\s+"?IssuedDocument"?/i,
     /TRUNCATE[^;]*"?IssuedDocument"?/i
   ]
-  const ALLOWED = [{ file: 'src/demo/seed.ts', line: 'prisma.issuedDocument.deleteMany(),' }]
+  const ALLOWED = [{ file: 'src/demo/seed.ts', line: 'await tx.issuedDocument.deleteMany()' }]
 
   async function sourceFiles(dir: string): Promise<string[]> {
     const entries = await readdir(dir, { withFileTypes: true })

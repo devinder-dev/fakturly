@@ -12,6 +12,14 @@ The demo deployment runs with `DEMO_MODE=true`, which publishes the demo
 logins at `GET /demo` and rebuilds the dataset every night at 03:00. A real
 deployment leaves it off — the route then does not exist at all.
 
+The rebuild deletes every organization's data. In production it first
+checks that every organization is one the demo seeds (by organisationsnummer:
+Fakturly Demo AB `559123-4561`, Bergström Konsult AB `559214-8067`), and if
+one is not, it refuses and deletes nothing. The log says
+`[demo-reset] job failed … Refusing to wipe: 1 organization(s) exist that
+the demo did not seed`. That is a backstop, not permission: a real company
+never belongs on a `DEMO_MODE` deployment.
+
 ---
 
 ## 1. Database — Supabase
@@ -85,7 +93,8 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
    bun run seed:demo
    ```
 
-   From then on the nightly job keeps it fresh.
+   It creates both demo companies and prints the three logins. From then on
+   the nightly job keeps it fresh.
 
 5. Check: `https://<api>.onrender.com/health/ready` should answer
    `{"status":"ready","database":"up","redis":"up"}`.

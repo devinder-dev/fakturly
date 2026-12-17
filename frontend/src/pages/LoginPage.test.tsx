@@ -107,4 +107,28 @@ describe('LoginPage', () => {
     renderLogin()
     expect(await screen.findByRole('button', { name: 'Som administratör' })).toBeInTheDocument()
   })
+
+  test('two demo companies: each admin button names its company, so no two buttons read alike', async () => {
+    fakeFetch((url) => {
+      if (url.endsWith('/auth/refresh')) return jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'x', requestId: 'r' } })
+      if (url.endsWith('/demo')) {
+        return jsonResponse(200, {
+          accounts: [
+            { role: 'ADMIN', email: 'a@demo', password: 'p', label: 'A', organization: 'Fakturly Demo AB' },
+            { role: 'CLIENT', email: 'k@demo', password: 'p', label: 'K' },
+            { role: 'ADMIN', email: 'b@demo', password: 'p', label: 'B', organization: 'Bergström Konsult AB' }
+          ],
+          resetsNightly: true
+        })
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+
+    renderLogin()
+    const names = ['Som administratör – Fakturly Demo AB', 'Som kund', 'Som administratör – Bergström Konsult AB']
+    for (const name of names) {
+      expect(await screen.findByRole('button', { name })).toBeInTheDocument()
+    }
+    expect(screen.getByText(/Två företag/)).toBeInTheDocument()
+  })
 })

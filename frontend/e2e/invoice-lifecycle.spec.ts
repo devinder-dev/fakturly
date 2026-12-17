@@ -27,7 +27,8 @@ const badge = (page: Page, text: string) => page.locator('span.rounded-full', { 
 
 async function loginAsDemoAdmin(page: Page) {
   await page.goto('/login')
-  await page.getByRole('button', { name: 'Som administratör' }).click()
+  // Two demo companies, two admin buttons: the first company's, by name.
+  await page.getByRole('button', { name: 'Som administratör – Fakturly Demo AB' }).click()
   await page.waitForURL('**/dashboard')
 }
 
@@ -115,8 +116,12 @@ test('a client sees only their own invoices and cannot reach admin pages', async
   await page.waitForURL('**/invoices')
   await expect(page.getByRole('heading', { name: 'Mina fakturor' })).toBeVisible()
 
-  // Every row belongs to Nordström Bygg AB — the demo client. Nothing to
-  // assert per row on screen, but the admin links must be absent...
+  // Every row belongs to Nordström Bygg AB — the demo client — who buys
+  // from both demo companies: one login, both sellers, each row naming its
+  // seller (the two series both start at 0001).
+  await expect(page.getByRole('cell', { name: 'Fakturly Demo AB' }).first()).toBeVisible()
+  await expect(page.getByRole('cell', { name: 'Bergström Konsult AB' }).first()).toBeVisible()
+  // The admin links must be absent...
   await expect(page.getByRole('link', { name: 'Kunder' })).toHaveCount(0)
   await expect(page.getByRole('link', { name: 'Rapporter' })).toHaveCount(0)
 

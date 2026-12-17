@@ -70,6 +70,9 @@ export function ClientInvoicesPage() {
                 <thead className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
                   <tr>
                     <th className="px-6 py-3 font-medium">Nummer</th>
+                    {/* Two sellers' series both start at 0001: the number
+                        alone does not say whose invoice it is. */}
+                    <th className="px-6 py-3 font-medium">Från</th>
                     <th className="px-6 py-3 font-medium">Förfaller</th>
                     <th className="px-6 py-3 font-medium">Status</th>
                     <th className="px-6 py-3 text-right font-medium">Belopp</th>
@@ -86,6 +89,7 @@ export function ClientInvoicesPage() {
                           {invoice.invoiceNumber}
                         </Link>
                       </td>
+                      <td className="px-6 py-4 text-slate-900">{invoice.seller.name}</td>
                       <td className="px-6 py-4 text-slate-600">
                         {formatDate(invoice.dueDate)}
                       </td>

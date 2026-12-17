@@ -6,71 +6,159 @@
 // created for the run and thrown away after it.
 //
 // Run locally, deliberately:  ALLOW_DB_WIPE=1 bun test tests/integration/demo-seed
+//
+// Two companies since phase 6 (ADR 56). Most checks run PER ORGANIZATION:
+// a series, a ledger and an archive belong to one company, and a check over
+// the whole table would pass for two halves that are each wrong.
 
 import { describe, test, expect, beforeAll } from 'bun:test'
-import { resetDemoData, DEMO_ACCOUNTS } from '../../src/demo/seed.ts'
-import { prisma, pdfText } from '../helpers.ts'
-import { buildTestApp } from '../helpers.ts'
+import { resetDemoData, DEMO_ACCOUNTS, DEMO_ORG_NUMBERS } from '../../src/demo/seed.ts'
+import {
+  prisma,
+  pdfText,
+  buildTestApp,
+  clearRateLimits,
+  createTestOrganization,
+  cleanupOrganizations
+} from '../helpers.ts'
 
 const allowed = process.env.ALLOW_DB_WIPE === '1'
 const NOW = new Date('2026-09-04T10:00:00Z')
 
+type Summary = Awaited<ReturnType<typeof resetDemoData>>
+
+/** The demo's companies, first-seeded first, with their ids. */
+async function demoOrganizations() {
+  return prisma.organization.findMany({
+    where: { orgNumber: { in: [...DEMO_ORG_NUMBERS] } },
+    orderBy: { createdAt: 'asc' },
+    select: { id: true, name: true, orgNumber: true }
+  })
+}
+
+async function login(email: string, password: string) {
+  const app = await buildTestApp()
+  await clearRateLimits()
+  const res = await app.inject({
+    method: 'POST',
+    url: '/auth/login',
+    payload: { email, password },
+    remoteAddress: '198.51.100.140'
+  })
+  return { app, res }
+}
+
 describe.skipIf(!allowed)('resetDemoData', () => {
-  let summary: Awaited<ReturnType<typeof resetDemoData>>
+  let summary: Summary
 
   beforeAll(async () => {
     summary = await resetDemoData(NOW)
   })
 
-  test('creates the advertised accounts, both able to log in', async () => {
-    const app = await buildTestApp()
+  test('🏢 two companies, in seeding order, and nothing else', async () => {
+    const organizations = await prisma.organization.findMany({ orderBy: { createdAt: 'asc' }, select: { name: true, orgNumber: true } })
+    expect(organizations.map((o) => o.name)).toEqual(['Fakturly Demo AB', 'Bergström Konsult AB'])
+    expect(organizations.map((o) => o.orgNumber)).toEqual([...DEMO_ORG_NUMBERS])
+    expect(summary.organizations).toBe(2)
+    expect(summary.byOrganization.map((o) => o.name)).toEqual(['Fakturly Demo AB', 'Bergström Konsult AB'])
+  })
 
-    for (const account of [DEMO_ACCOUNTS.admin, DEMO_ACCOUNTS.client]) {
-      const res = await app.inject({
-        method: 'POST',
-        url: '/auth/login',
-        payload: { email: account.email, password: account.password },
-        remoteAddress: '198.51.100.140'
-      })
+  test('the three advertised accounts log in — each admin into their own company', async () => {
+    const [first, second] = await demoOrganizations()
+
+    for (const [account, organizationId] of [
+      [DEMO_ACCOUNTS.admin, first!.id],
+      [DEMO_ACCOUNTS.otherAdmin, second!.id]
+    ] as const) {
+      const { app, res } = await login(account.email, account.password)
       expect(res.statusCode).toBe(200)
+      const me = await app.inject({ method: 'GET', url: '/auth/me', headers: { authorization: `Bearer ${res.json().accessToken}` } })
+      expect(me.json().user.organization.id).toBe(organizationId)
+    }
+
+    // The customer buys from both: one login, both sellers' invoices.
+    const { app, res } = await login(DEMO_ACCOUNTS.client.email, DEMO_ACCOUNTS.client.password)
+    expect(res.statusCode).toBe(200)
+    const list = await app.inject({
+      method: 'GET',
+      url: '/invoices?limit=100',
+      headers: { authorization: `Bearer ${res.json().accessToken}` }
+    })
+    const sellers = new Set(list.json().invoices.map((invoice: { seller: { name: string } }) => invoice.seller.name))
+    expect(sellers).toEqual(new Set(['Fakturly Demo AB', 'Bergström Konsult AB']))
+  })
+
+  test('🏢 everything belongs to its own company, the way each role belongs', async () => {
+    const organizations = await demoOrganizations()
+
+    for (const [index, organization] of organizations.entries()) {
+      const expected = summary.byOrganization[index]!
+      // Staff: one admin, in this organization.
+      expect(await prisma.user.count({ where: { role: 'ADMIN', organizationId: organization.id } })).toBe(1)
+      expect(await prisma.client.count({ where: { organizationId: organization.id } })).toBe(expected.clients)
+      expect(await prisma.invoice.count({ where: { organizationId: organization.id } })).toBe(expected.invoices)
+      // An invoice's customer record is its own company's (the composite FK
+      // guarantees it; this says the seed did not need the FK to say no).
+      expect(
+        await prisma.invoice.count({ where: { organizationId: organization.id, client: { organizationId: { not: organization.id } } } })
+      ).toBe(0)
+    }
+
+    // Customer logins: in no organization (ADR 56).
+    expect(await prisma.user.count({ where: { role: 'CLIENT', organizationId: { not: null } } })).toBe(0)
+    // Nordström Bygg AB: ONE login, a customer record with each seller.
+    const showcase = await prisma.user.findUniqueOrThrow({
+      where: { email: DEMO_ACCOUNTS.client.email },
+      select: { clients: { select: { organizationId: true, firstSignInAt: true } } }
+    })
+    expect(showcase.clients.map((c) => c.organizationId).sort()).toEqual(organizations.map((o) => o.id).sort())
+    expect(showcase.clients.every((c) => c.firstSignInAt !== null)).toBe(true)
+
+    expect(await prisma.user.count()).toBe(summary.users)
+    expect(await prisma.client.count()).toBe(summary.clients)
+  })
+
+  test('each company has its own unbroken series, starting at 0001', async () => {
+    for (const organization of await demoOrganizations()) {
+      const invoices = await prisma.invoice.findMany({
+        where: { organizationId: organization.id },
+        orderBy: { invoiceNumber: 'asc' },
+        select: { invoiceNumber: true }
+      })
+      expect(invoices.length).toBeGreaterThan(0)
+      invoices.forEach((invoice, index) => {
+        expect(invoice.invoiceNumber).toBe(`${NOW.getUTCFullYear()}-${String(index + 1).padStart(4, '0')}`)
+      })
     }
   })
 
-  test('🏢 everything belongs to the one demo organization, the way each role belongs', async () => {
-    const organizations = await prisma.organization.findMany({ select: { id: true } })
-    expect(organizations).toHaveLength(summary.organizations)
-    const demo = organizations[0]!.id
-
-    // Staff: in the organization. Customer logins: in none (ADR 56) — they
-    // reach it through a customer record, and every record is the demo's.
-    const users = await prisma.user.findMany({ select: { role: true, organizationId: true } })
-    expect(users.filter((u) => u.role === 'ADMIN').every((u) => u.organizationId === demo)).toBe(true)
-    expect(users.filter((u) => u.role === 'CLIENT').every((u) => u.organizationId === null)).toBe(true)
-
-    expect(await prisma.client.count({ where: { organizationId: demo } })).toBe(summary.clients)
-    expect(await prisma.invoice.count({ where: { organizationId: { not: demo } } })).toBe(0)
-  })
-
-  test('the numbers form an unbroken series starting at 0001', async () => {
-    const invoices = await prisma.invoice.findMany({
-      orderBy: { invoiceNumber: 'asc' },
-      select: { invoiceNumber: true }
-    })
-
-    expect(invoices).toHaveLength(summary.invoices)
-    invoices.forEach((invoice, index) => {
-      expect(invoice.invoiceNumber).toBe(`${NOW.getUTCFullYear()}-${String(index + 1).padStart(4, '0')}`)
-    })
-  })
-
-  test('numbers increase with issue dates', async () => {
-    const invoices = await prisma.invoice.findMany({
-      orderBy: { invoiceNumber: 'asc' },
-      select: { issueDate: true }
-    })
-    for (let i = 1; i < invoices.length; i += 1) {
-      expect(invoices[i]!.issueDate >= invoices[i - 1]!.issueDate).toBe(true)
+  test('within each company, numbers increase with issue dates', async () => {
+    for (const organization of await demoOrganizations()) {
+      const invoices = await prisma.invoice.findMany({
+        where: { organizationId: organization.id },
+        orderBy: { invoiceNumber: 'asc' },
+        select: { issueDate: true }
+      })
+      for (let i = 1; i < invoices.length; i += 1) {
+        expect(invoices[i]!.issueDate >= invoices[i - 1]!.issueDate).toBe(true)
+      }
     }
+  })
+
+  test('the summary counts each company from the database', async () => {
+    for (const [index, organization] of (await demoOrganizations()).entries()) {
+      const expected = summary.byOrganization[index]!
+      const count = (where: object) => prisma.invoice.count({ where: { organizationId: organization.id, ...where } })
+      expect(await count({ status: 'PAID' })).toBe(expected.paid)
+      expect(await count({ status: 'DRAFT' })).toBe(expected.drafts)
+      expect(await count({ status: 'CREDITED' })).toBe(expected.credited)
+      expect(await count({ status: 'OVERDUE' })).toBe(expected.overdue)
+      expect(await count({ reminderSentAt: { not: null } })).toBe(expected.reminded)
+    }
+    // The second company tells the smaller story: nothing reminded, and
+    // overdue only as of today.
+    expect(summary.byOrganization[1]!.reminded).toBe(0)
+    expect(summary.byOrganization[1]!.overdue).toBeGreaterThan(0)
   })
 
   test('🔑 every sent invoice has a ledger row; drafts have none', async () => {
@@ -92,6 +180,68 @@ describe.skipIf(!allowed)('resetDemoData', () => {
     }
   })
 
+  test('📅 every ledger row is BORN with the date of what it records (none is re-dated afterwards)', async () => {
+    const invoices = await prisma.invoice.findMany({
+      where: { type: 'INVOICE' },
+      select: {
+        sentAt: true,
+        paidAt: true,
+        reminderSentAt: true,
+        creditNotes: { select: { issueDate: true } },
+        transactions: { select: { type: true, createdAt: true } }
+      }
+    })
+
+    const sameMoment = (a: Date | null | undefined, b: Date) => expect(a?.getTime()).toBe(b.getTime())
+    for (const invoice of invoices) {
+      for (const row of invoice.transactions) {
+        switch (row.type) {
+          case 'INVOICE_CREATED':
+            sameMoment(invoice.sentAt, row.createdAt)
+            break
+          case 'PAYMENT_RECEIVED':
+            sameMoment(invoice.paidAt, row.createdAt)
+            break
+          case 'REMINDER_FEE_ADDED':
+            sameMoment(invoice.reminderSentAt, row.createdAt)
+            break
+          case 'CREDIT_NOTE_ISSUED':
+          case 'LATE_FEE_WAIVED':
+          case 'REMINDER_FEE_WAIVED':
+            sameMoment(invoice.creditNotes[0]?.issueDate, row.createdAt)
+            break
+          case 'LATE_FEE_ADDED':
+            // Accrued by a run of the overdue job: a past one (the story's
+            // reminder or late payment) or the final one, as of NOW.
+            expect(row.createdAt > invoice.sentAt!).toBe(true)
+            break
+        }
+        // History: never the future, never before the invoice was issued.
+        expect(row.createdAt <= NOW).toBe(true)
+        expect(row.createdAt >= invoice.sentAt!).toBe(true)
+      }
+    }
+
+    // The story is spread over months, not all dated the day the seed ran.
+    const months = await prisma.$queryRaw<Array<{ months: bigint }>>`
+      SELECT COUNT(DISTINCT date_trunc('month', "createdAt")) AS months FROM "Transaction" WHERE "type" = 'INVOICE_CREATED'
+    `
+    expect(Number(months[0]!.months)).toBeGreaterThanOrEqual(6)
+  })
+
+  test('the second company was never touched by an overdue run in the past', async () => {
+    const [, second] = await demoOrganizations()
+    // Seeded after the first company's back-dated runs, and none of its own:
+    // every interest row it has was written by the final run, as of NOW.
+    const interest = await prisma.transaction.findMany({
+      where: { organizationId: second!.id, type: 'LATE_FEE_ADDED' },
+      select: { createdAt: true }
+    })
+    expect(interest.length).toBeGreaterThan(0)
+    expect(interest.every((row) => row.createdAt.getTime() === NOW.getTime())).toBe(true)
+    expect(await prisma.transaction.count({ where: { organizationId: second!.id, type: 'REMINDER_FEE_ADDED' } })).toBe(0)
+  })
+
   test('overdue invoices carry interest that the ledger explains to the öre', async () => {
     const overdue = await prisma.invoice.findMany({
       where: { status: 'OVERDUE' },
@@ -105,7 +255,7 @@ describe.skipIf(!allowed)('resetDemoData', () => {
     }
   })
 
-  test('paid-late invoices settled for gross plus the interest owed that day', async () => {
+  test('paid invoices settled for gross plus the interest owed that day', async () => {
     const paid = await prisma.invoice.findMany({
       where: { status: 'PAID' },
       select: { grossTotalOre: true, lateFeeOre: true, transactions: true }
@@ -120,24 +270,35 @@ describe.skipIf(!allowed)('resetDemoData', () => {
     }
   })
 
-  test('a credited invoice balances to zero and links to its credit note', async () => {
+  test('a credited invoice balances to zero and links to its credit note, in its own company', async () => {
     const credited = await prisma.invoice.findMany({
       where: { status: 'CREDITED' },
-      select: { transactions: true, creditNotes: { select: { type: true } } }
+      select: { organizationId: true, transactions: true, creditNotes: { select: { type: true, organizationId: true } } }
     })
-    expect(credited.length).toBeGreaterThan(0)
+    expect(new Set(credited.map((invoice) => invoice.organizationId)).size).toBe(2) // one in each
     for (const invoice of credited) {
       expect(invoice.transactions.reduce((sum, row) => sum + row.amountOre, 0)).toBe(0)
       expect(invoice.creditNotes[0]?.type).toBe('CREDIT_NOTE')
+      expect(invoice.creditNotes[0]?.organizationId).toBe(invoice.organizationId)
     }
   })
 
-  test('📄 every issued document is archived, every draft is not, and each credit note is dated in the past', async () => {
+  test('📄 every issued document is archived with its seller, every draft is not, and each credit note is dated in the past', async () => {
     const invoices = await prisma.invoice.findMany({
-      select: { id: true, status: true, type: true, issueDate: true, createdAt: true, issuedDocument: { select: { pdf: true } } }
+      select: {
+        status: true,
+        type: true,
+        issueDate: true,
+        createdAt: true,
+        organization: { select: { name: true } },
+        issuedDocument: { select: { pdf: true } }
+      }
     })
     for (const invoice of invoices) {
       expect(invoice.issuedDocument !== null).toBe(invoice.status !== 'DRAFT')
+      // Each company's documents name that company — the seller snapshot
+      // taken at issue, not the first organization's details for all.
+      if (invoice.issuedDocument) expect(pdfText(invoice.issuedDocument.pdf)).toContain(invoice.organization.name)
     }
     // Dated by the service at issue — the archived file carries the same
     // date as the row, because nothing re-dates it afterwards.
@@ -152,10 +313,43 @@ describe.skipIf(!allowed)('resetDemoData', () => {
     }
   })
 
-  test('is idempotent — running twice gives the same dataset', async () => {
-    const again = await resetDemoData(NOW)
+  test("🧊 the wipe's permission ends with the wipe — the freeze triggers guard the new dataset", async () => {
+    // The wipe declares itself with SET LOCAL; were it a plain SET, the
+    // pooled connection would carry the permission into the next request.
+    // (A Prisma query is a lazy "PrismaPromise", not a Promise: run it.)
+    const outcome = (query: PromiseLike<unknown>) => Promise.resolve(query).then(() => 'allowed', () => 'refused')
+    const issued = await prisma.invoice.findFirstOrThrow({ where: { status: 'SENT' }, select: { id: true } })
+    expect(await outcome(prisma.issuedDocument.deleteMany({ where: { invoiceId: issued.id } }))).toBe('refused')
+    expect(
+      await outcome(prisma.invoiceItem.updateMany({ where: { invoiceId: issued.id }, data: { description: 'Ändrad i efterhand' } }))
+    ).toBe('refused')
+    expect(await prisma.issuedDocument.count({ where: { invoiceId: issued.id } })).toBe(1)
+  })
+
+  test('🛡️ the production guard refuses to wipe a company the demo did not seed — and deletes nothing', async () => {
+    const stranger = await createTestOrganization('Riktig Kund AB')
+    try {
+      const before = await prisma.invoice.count()
+      const failure = await resetDemoData(NOW, { refuseUnknownOrganizations: true }).catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(Error)
+      expect((failure as Error).message).toContain('Refusing to wipe: 1 organization(s)')
+      // A count, never the number: an organisationsnummer can be a person's.
+      expect((failure as Error).message).not.toContain(stranger.orgNumber)
+
+      // Nothing went: not the stranger, not the demo.
+      expect(await prisma.organization.count({ where: { id: stranger.id } })).toBe(1)
+      expect(await prisma.invoice.count()).toBe(before)
+    } finally {
+      await cleanupOrganizations([stranger.id])
+    }
+  })
+
+  test('is idempotent — running twice gives the same dataset, guard on', async () => {
+    // With only the demo's own companies present, the guard lets it through.
+    const again = await resetDemoData(NOW, { refuseUnknownOrganizations: true })
     expect(again).toEqual(summary)
     expect(await prisma.invoice.count()).toBe(summary.invoices)
     expect(await prisma.user.count()).toBe(summary.users)
+    expect(await prisma.organization.count()).toBe(summary.organizations)
   })
 })

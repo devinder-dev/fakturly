@@ -208,6 +208,13 @@ removes an entire class of abuse (fake signups, enumeration on register).
 **Rejected:** Public registration with a forced `CLIENT` role. Easier to test,
 but leaves the missing-`Client`-record problem unsolved.
 
+> **Amended by ADR 56 (2026-12-17):** still no public registration, but the
+> first admin of each organization is created by the operator
+> (`bun run org:create`), not by a seed. A customer's login is no longer one
+> per `Client`: an address that already has a login gets a new customer
+> record with the next seller and keeps its one password (phase 5). The demo
+> seeds two companies, each with its own admin, and one customer of both.
+
 ---
 
 ## 14. Access + refresh tokens with rotation and theft detection
@@ -390,6 +397,13 @@ creation in the system behind one row.
 failure leaves a number unused. A gap is explainable; a duplicate is not.
 
 Verified with 50 parallel allocations producing an unbroken 1–50.
+
+> **Amended by ADR 56 (2026-12-17):** the counter is per organization and
+> year (`InvoiceNumberSeries` keyed by `(organizationId, year)`), because the
+> unbroken series Bokföringslagen asks for is the seller's, not the
+> platform's. Every company starts at 0001, so two sellers' invoices can
+> share a number: anything that shows invoices from several sellers to one
+> person (the customer portal) names the seller on each row.
 
 ---
 
@@ -647,6 +661,11 @@ of the truth, and two copies drift.
 > **Superseded for issued documents by ADR 56, round 7 (2026-12-09):** an
 > issued invoice or credit note is rendered once, at issue, and the stored
 > bytes are served. Drafts are still rendered on every request.
+>
+> **Also amended by ADR 56, phase 4:** the seller printed on a document is
+> the organization's details, snapshotted onto the invoice when it is
+> issued, not `env.COMPANY_*`. A seller who edits its address later changes
+> its next invoice, never one already sent.
 
 **Decision:** `GET /invoices/:id/pdf` renders the document from the invoice
 row every time, with `@react-pdf/renderer`, behind the same ownership check as
@@ -1165,8 +1184,9 @@ working as designed; recorded because it will look like a flaky test next time.
 
 ## 56. Multi-tenancy: every row belongs to an organization
 
-*Built in phases on one branch, merged as one PR. This entry grows with each
-phase; the parts marked "later" are decided but not yet built.*
+*Built in six phases on one branch, merged as one PR. Final as of phase 6
+(2026-12-17): everything below is built. A change after the merge gets a
+dated amendment note here or an entry of its own.*
 
 **Context:** Fakturly had exactly one seller, described by `env.COMPANY_*`,
 and every admin saw every row. A real invoicing SaaS serves many companies
@@ -1179,9 +1199,10 @@ tenant-scoped from day one.
 schema per tenant isolates harder but multiplies migrations, connections and
 backups by the number of customers. The price of the shared design is that
 isolation depends on every query filtering by tenant, so it is enforced in
-three layers: composite foreign keys in SQL (later), an explicit
+three layers: composite foreign keys in SQL, an explicit
 `organizationId`-first parameter on every tenant repository function, and a
-cross-tenant test suite with a coverage guard (later).
+cross-tenant test suite with a coverage guard. All three are built; the
+phases below say when.
 
 **Phase 1 — every user belongs to an organization:**
 
@@ -1441,7 +1462,8 @@ cross-tenant test suite with a coverage guard (later).
   for an existing one, which is exactly the oracle the identical 201 closes.
 - **Known, older than this branch:** the nightly demo wipe deletes every
   organization's data (a real tenant must never live on a `DEMO_MODE`
-  deployment; a guard is planned with the two-organization demo in phase 6).
+  deployment; a guard is planned with the two-organization demo in phase 6 —
+  *built, see phase 6*).
   Customers could see their seller's DRAFT invoices; **decided: hidden from
   the customer portal in phase 3**. A draft was never issued, so it is not
   yet an invoice to anyone but its seller.
@@ -1666,7 +1688,8 @@ cross-tenant test suite with a coverage guard (later).
     extend, its Retry-After is the real remaining time, and it fails closed.
     *Left:* a seller that removes its VAT number can still issue invoices
     with VAT (a mervärdesskattelagen question, not a security one — wave 3);
-    the demo seed's back-dating `transaction.updateMany` is phase 6's.
+    the demo seed's back-dating `transaction.updateMany` is phase 6's
+    (*done, see phase 6*).
 
 **Round 7 — review of phase 4 (1 high, 2 medium, 7 low; three owner decisions):**
 
@@ -2097,9 +2120,71 @@ cross-tenant test suite with a coverage guard (later).
   asks the app's own client for `SHOW statement_timeout` (`15s`), so a pool
   built without the setting fails CI.
 
-**Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
-scoped is left printing another tenant's details. The release still waits
-for phase 6 (two-org demo, wipe guard). No deploy between phases.
+**Phase 6 — two demo companies, the wipe guard, and a ledger born with its dates:**
+
+- **Two companies.** Fakturly Demo AB (eight months of history, every kind
+  of outcome) and Bergström Konsult AB (`559214-8067`, a shorter story; its
+  bankgiro `765-4321` fails the check digit on purpose, like the first
+  company's, so no demo PDF shows a payable account). `seedOrganization(…)`
+  builds one company — itself, its admin, its customers, its story — and
+  runs for each. Each has its own series from 0001. Nordström Bygg AB buys
+  from both: one login, a customer record with each seller. A third demo
+  login, the second company's admin, shows the point of the whole ADR — two
+  admins, each seeing only their own company. The demo buttons name the
+  company (`Som administratör – Bergström Konsult AB`): two buttons both
+  called "Som administratör" could not be told apart, by a visitor or a
+  screen reader. The customer portal gained a "Från" column for the same
+  reason the numbers needed it: both series start at 0001.
+- **The overdue job decides the order.** `runOverdueCheck` is deliberately
+  cross-tenant. The first company's story runs it on past dates (interest
+  before a reminder; late payments), so that company is seeded first, while
+  the second does not yet exist, and the second's story never runs it in
+  the past. The seed checks that before it deletes anything (an empty demo
+  at 03:00 is worse than an error). One final `runOverdueCheck(now)` after
+  both companies. *Rejected:* an organization parameter on the job, used by
+  the seed alone — a cross-tenant job with a tenant filter only a demo needs.
+- **The ledger is born with its dates.** The seed used to create ledger rows
+  dated today and move them with `transaction.updateMany` (five places).
+  Now the functions that write ledger rows take the moment as a parameter
+  that defaults to now and that no route passes: `markSent`/`sendInvoice`
+  (`sentAt`), `markPaid` (`paidAt`), `createCreditNote` (`issuedAt`, on the
+  credit note and its three rows), `chargeReminderFee` (its `sentAt`), and
+  the overdue job (its `now`). The seed passes the story's date. A plain
+  `Date` parameter, like `issueCreditNote`'s and the overdue job's: an
+  injected clock object would be more machinery for one caller. A grep test
+  (`tests/unit/append-only.test.ts`) fails if `src/` holds any update,
+  upsert or delete of `Transaction` or `AuditLog`, through Prisma or raw
+  SQL; the only lines allowed are the demo wipe's two deletes, and a second
+  test proves each pattern bites. *Changed on the way:* the interest the
+  final run accrues is dated today, when the job computed it (its text
+  names the days late), not back-dated to the day after the due date. That
+  is what a system switched on today would show, and the SIE export books
+  interest on that date.
+- **The wipe guard.** In production (and when a test asks), the wipe first
+  locks `"Organization"` in EXCLUSIVE mode, counts organizations whose
+  orgNumber is not one the demo seeds, and refuses, deleting nothing, if
+  there is one. The lock closes the gap between that check and the delete:
+  reads go on, but an `org:create` waits until the wipe commits. The error
+  gives a count, never the numbers: an organisationsnummer can be a sole
+  trader's personnummer. Off outside production, so a developer can reset a
+  database that has test companies in it. *Limit:* the guard trusts the
+  orgNumber; a real tenant must still never live on a `DEMO_MODE`
+  deployment. To run the check inside the wipe, the wipe is now an
+  interactive transaction (60 s timeout) instead of an array of queries; it
+  still declares itself with `SET LOCAL fakturly.archive_wipe`, and a test
+  shows the permission ends with it (after a reseed, deleting an archived
+  document or editing an issued line is refused again).
+- **A miscount fixed:** the summary's `overdue` counted only invoices the
+  final run newly marked, so the reminded invoice (overdue since the
+  reminder) was missing. It is now counted from the table, per company.
+- `demo-seed.test.ts` checks per company: its series, counts and seller on
+  every archived PDF; every ledger row dated by what it records; no
+  past-dated run in the second company; the guard refusing a stranger and
+  letting the demo through; idempotency.
+
+**Ready to deploy as one release:** phases 1–6 are done. The tenancy
+migrations and the deployment steps are in `docs/deployment.md`. No deploy
+happened between phases.
 
 **Checklist for every future tenant table** (each one, every time):
 `organizationId` NOT NULL · composite foreign key to its tenant parent ·

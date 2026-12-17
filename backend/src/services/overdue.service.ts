@@ -99,7 +99,8 @@ export async function runOverdueCheck(now: Date = new Date()): Promise<OverdueRu
       incrementOre: Math.max(0, increment),
       currency: invoice.currency,
       daysLate,
-      newlyOverdue
+      newlyOverdue,
+      at: now
     })
 
     if (newlyOverdue) markedOverdue += 1
@@ -142,6 +143,8 @@ async function applyOverdue(params: {
   currency: string
   daysLate: number
   newlyOverdue: boolean
+  /** The run's `now`: the interest is accrued as of then, so the row says so. */
+  at: Date
 }): Promise<void> {
   await prisma.$transaction(async (tx) => {
     // The status guard is in the WHERE clause, so an invoice paid between the
@@ -168,7 +171,8 @@ async function applyOverdue(params: {
           currency: params.currency,
           description:
             `Dröjsmålsränta för faktura ${params.invoiceNumber}, ` +
-            `${params.daysLate} dagar efter förfallodatum`
+            `${params.daysLate} dagar efter förfallodatum`,
+          createdAt: params.at
         }
       })
     }
