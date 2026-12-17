@@ -41,8 +41,9 @@
 //   1. Without { authTagLength: 16 }, Bun 1.3 ACCEPTS a truncated tag: the
 //      first 4 bytes of a real tag open the ciphertext (only a DEP0182
 //      warning is printed). Forgery odds go from 2^-128 to 2^-32. Bun 1.4.4
-//      rejects it — but the production image is oven/bun:1.3-slim. We pass
-//      authTagLength AND check the tag is exactly 16 bytes before decrypting.
+//      rejects it, and the image is pinned to 1.4.4 since 2026-12-17 — but
+//      a pin can be rolled back, so we still pass authTagLength AND check
+//      the tag is exactly 16 bytes before decrypting.
 //   2. decipher.update() returns plaintext BEFORE the tag is checked —
 //      with a wrong tag, update() alone happily returns the text. Only
 //      final() authenticates. Nothing is returned until final() succeeds.

@@ -9,7 +9,8 @@
 # shipping .ts files rather than minified JS — irrelevant for a server.
 
 # ── Stage 1: install ─────────────────────────────────────────
-FROM oven/bun:1.3-slim AS install
+# Same Bun as CI, pinned by digest; ≥ 1.4.3 because older Bun leaks the BankID mTLS client cert (bun#43684, ADR 59).
+FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4 AS install
 
 WORKDIR /app
 
@@ -31,7 +32,7 @@ COPY src/lib/databaseTls.ts ./src/lib/databaseTls.ts
 RUN DATABASE_URL="postgresql://build:build@localhost:5432/build" bunx prisma generate
 
 # ── Stage 2: run ─────────────────────────────────────────────
-FROM oven/bun:1.3-slim
+FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4
 
 WORKDIR /app
 
