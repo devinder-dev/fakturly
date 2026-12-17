@@ -79,14 +79,22 @@ export async function deleteInvoiceItems(where: Prisma.InvoiceItemWhereInput): P
  * WinAnsi strings, `<...> Tj` or `[<...> kern <...>] TJ`. Inflate, pull the
  * hex out, decode. Lets a test assert what the customer READS — "BETALD",
  * a name, a date — instead of only the uncompressed metadata.
+ *
+ * Each stream is read by the `/Length` its dictionary declares, never up
+ * to the next "endstream": compressed bytes are arbitrary, and a stream
+ * whose last byte was 0x0D used to lose it to the "\r\n" before
+ * "endstream", fail to inflate and drop its whole page (round 9).
  */
 export function pdfText(bytes: Uint8Array): string {
   const raw = Buffer.from(bytes).toString('latin1')
   const shown: string[] = []
-  for (const stream of raw.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+  for (const stream of raw.matchAll(/<<([^<>]*)>>\s*stream\r?\n/g)) {
+    const length = /\/Length (\d+)\b(?!\s+\d+\s+R\b)/.exec(stream[1]!)
+    if (!length) continue // an indirect length ("/Length 7 0 R"): react-pdf writes none
+    const start = stream.index + stream[0].length
     let content: string
     try {
-      content = inflateSync(Buffer.from(stream[1]!, 'latin1')).toString('latin1')
+      content = inflateSync(Buffer.from(raw.slice(start, start + Number(length[1])), 'latin1')).toString('latin1')
     } catch {
       continue // not a compressed stream (a font, an image): no text in it
     }

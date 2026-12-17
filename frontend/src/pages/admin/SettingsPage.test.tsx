@@ -8,7 +8,8 @@ import { describe, test, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { SettingsPage, changesBetween } from './SettingsPage.tsx'
+import { SettingsPage, changesBetween, isStale } from './SettingsPage.tsx'
+import { ORGANIZATION_KEY } from '../../lib/organization.ts'
 import type { Organization } from '../../lib/types.ts'
 
 vi.mock('../../lib/auth.tsx', () => ({
@@ -36,9 +37,14 @@ const apiError = (status: number, code: string, message: string, details?: unkno
 
 type Patch = (body: Record<string, unknown>) => Response
 
-/** Fakes the three calls the page makes. `demo` decides what /demo answers. */
+/**
+ * Fakes the three calls the page makes. `demo` decides what /demo answers.
+ * `serve` changes what GET /organization answers from then on — another
+ * admin's save, seen at the next refetch.
+ */
 function renderSettings({ demo = false, patch }: { demo?: boolean; patch?: Patch } = {}) {
   const patches: Array<Record<string, unknown>> = []
+  let live = ORGANIZATION
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -51,9 +57,11 @@ function renderSettings({ demo = false, patch }: { demo?: boolean; patch?: Patch
       if (url.endsWith('/organization') && init?.method === 'PATCH') {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>
         patches.push(body)
-        return patch ? patch(body) : json(200, { organization: { ...ORGANIZATION, ...body, updatedAt: 'later' } })
+        if (patch) return patch(body)
+        live = { ...live, ...body, updatedAt: 'later' } as Organization
+        return json(200, { organization: live })
       }
-      if (url.endsWith('/organization')) return json(200, { organization: ORGANIZATION })
+      if (url.endsWith('/organization')) return json(200, { organization: live })
       throw new Error(`unexpected request ${url}`)
     })
   )
@@ -63,7 +71,10 @@ function renderSettings({ demo = false, patch }: { demo?: boolean; patch?: Patch
       <SettingsPage />
     </QueryClientProvider>
   )
-  return patches
+  const serve = (organization: Organization) => {
+    live = organization
+  }
+  return { patches, client, serve }
 }
 
 beforeEach(() => {
@@ -82,7 +93,7 @@ describe('SettingsPage', () => {
   })
 
   test('saves only what changed — an emptied bankgiro as null — and confirms', async () => {
-    const patches = renderSettings()
+    const { patches } = renderSettings()
     const bankgiro = await screen.findByLabelText('Bankgiro')
     await waitFor(() => expect(bankgiro).toBeEnabled())
 
@@ -128,8 +139,48 @@ describe('SettingsPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(message)
   })
 
+  test('another admin\'s change, seen at a refetch, is never written back — only this admin\'s edit is sent', async () => {
+    const { patches, client, serve } = renderSettings()
+    const address = await screen.findByLabelText('Adress')
+    await waitFor(() => expect(address).toBeEnabled())
+
+    // Another admin switches the bankgiro; this page refetches (a
+    // reconnect, another page mounting the query after its staleTime).
+    serve({ ...ORGANIZATION, bankgiro: '5402-9681', updatedAt: '2026-12-10T09:00:00.000Z' })
+    await client.refetchQueries({ queryKey: ORGANIZATION_KEY })
+
+    expect(
+      await screen.findByText('Uppgifterna har ändrats sedan du öppnade sidan – ladda om sidan för att se dem.')
+    ).toBeInTheDocument()
+    // The form still shows what it was filled from: no silent swap under
+    // the admin's cursor.
+    expect(screen.getByLabelText('Bankgiro')).toHaveValue('5050-1055')
+
+    await userEvent.clear(address)
+    await userEvent.type(address, 'Lilla torget 3, 411 18 Göteborg')
+    await userEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }))
+
+    // The address only. Diffed against the live query, the bankgiro would
+    // have counted as "changed" and gone back to 5050-1055.
+    await waitFor(() => expect(patches).toEqual([{ address: 'Lilla torget 3, 411 18 Göteborg' }]))
+
+    // After the save the form starts again from the stored row, which
+    // includes the other admin's bankgiro: nothing is stale any more.
+    expect(await screen.findByText('Sparat.')).toBeInTheDocument()
+    expect(screen.getByLabelText('Bankgiro')).toHaveValue('5402-9681')
+    expect(screen.queryByText(/Uppgifterna har ändrats sedan du öppnade sidan/)).not.toBeInTheDocument()
+  })
+
+  test('a refetch that brings nothing new shows no note', async () => {
+    const { client } = renderSettings()
+    const address = await screen.findByLabelText('Adress')
+    await waitFor(() => expect(address).toBeEnabled())
+    await client.refetchQueries({ queryKey: ORGANIZATION_KEY })
+    expect(screen.queryByText(/Uppgifterna har ändrats sedan du öppnade sidan/)).not.toBeInTheDocument()
+  })
+
   test('🔒 in the demo the whole page is read-only, says why, and never sends a PATCH', async () => {
-    const patches = renderSettings({ demo: true })
+    const { patches } = renderSettings({ demo: true })
     expect(await screen.findByText(/I demon kan företagsuppgifterna inte ändras/)).toBeInTheDocument()
 
     for (const label of ['Adress', 'E-post', 'Momsregistreringsnummer', 'Bankgiro', 'Betalningsvillkor (dagar)']) {
@@ -161,5 +212,15 @@ describe('changesBetween', () => {
 
   test('an emptied VAT number means "not VAT-registered": null', () => {
     expect(changesBetween(ORGANIZATION, { ...draft, vatNumber: '  ' })).toEqual({ vatNumber: null })
+  })
+})
+
+describe('isStale', () => {
+  test('a field the form shows moved: stale', () => {
+    expect(isStale({ ...ORGANIZATION, bankgiro: null }, ORGANIZATION)).toBe(true)
+  })
+
+  test('only updatedAt or the (read-only, shown live) name moved: not stale', () => {
+    expect(isStale({ ...ORGANIZATION, updatedAt: 'later', name: 'Nytt Namn AB' }, ORGANIZATION)).toBe(false)
   })
 })

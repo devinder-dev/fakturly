@@ -1971,7 +1971,11 @@ cross-tenant test suite with a coverage guard (later).
   record of that login that has none yet. A record a seller adds later
   starts empty whatever the login has done before, so seller B sees "ej
   accepterad" for another seller's active customer exactly as for an
-  address nobody has used. Admins get a boolean `inviteAccepted`, not the
+  address nobody has used. *(Corrected in round 9: that hides the login's
+  HISTORY, not its later activity. The next sign-in, for whichever seller,
+  sets the date on B's record too, so B's marker clears even if the person
+  never used B's portal. An accepted risk; see round 9 below.)* Admins get a
+  boolean `inviteAccepted`, not the
   date; it is absent from the 201, from a customer's own view and from
   `/clients/me`. Backfilled from the audit log (the first `LOGIN_SUCCESS`
   at or after the record was created). The demo's showcase customer is
@@ -1999,6 +2003,99 @@ cross-tenant test suite with a coverage guard (later).
   payment terms (30 until they load), in the admin's own time zone — the
   old default used UTC and came out a day short between midnight and
   01:00/02:00 Swedish time. A date the admin picks stays theirs.
+  *(Round 9: Stockholm's calendar, not the admin's zone — below.)*
+
+**Round 9 — review of phase 5 (2 medium, 5 low; one owner decision):**
+
+- **The settings form could undo another admin's change (medium).** It
+  kept its draft from mount but diffed it against the LIVE organization
+  query. After a refetch (a reconnect, another page mounting the query
+  after its five-minute staleTime) every field someone else had changed
+  differed from the draft, so the PATCH wrote the old value back, and the
+  change notices announced a "change" nobody made. Now the form diffs
+  against a **baseline**: the organization as it was when the form was
+  filled, taken at mount and again from each save's response. The live
+  query is only compared with it, through the same `changesBetween` rule,
+  to show "Uppgifterna har ändrats sedan du öppnade sidan – ladda om sidan
+  för att se dem". The form does not swap values under the admin's cursor.
+  A save sends only this admin's edits, and its response (the whole row)
+  becomes the new baseline, so the other admin's change then shows. Fields,
+  not `updatedAt`, decide "changed": a change made and undone, or an
+  operator's rename (the name is shown live, outside the form), leaves
+  nothing stale in it. *Left as it is:* two admins editing the SAME field
+  still means the last save wins. Refusing a stale save would need the
+  baseline's `updatedAt` sent as a precondition (`If-Match`, 412), a
+  change to the API; not needed for a form that a company's one or two
+  admins use.
+- **The cross-seller signal of `firstSignInAt` is an accepted risk (medium;
+  owner, 2026-12-10).** `login()` marks every customer record of the login,
+  so seller B's "inbjudan ej accepterad" clears when the person signs in for
+  seller A. B then learns that the address has a Fakturly login that was
+  used after the moment B added it. The behaviour is kept: the alternative,
+  marking only the seller whose portal was used, needs a "which seller" on
+  sign-in that the login flow does not have, and a customer sees every
+  seller in one portal. Why it is accepted:
+  - *Weak:* one bit, "used after T". It says nothing about which seller,
+    how often, or what was bought. B's own "you are now a customer of B"
+    email reached the person, who may well have signed in because of it.
+  - *One-shot:* no route deletes a customer, and the same address cannot
+    be added twice to one organization (unique per organization: a 409,
+    and no new record). B cannot re-arm the marker to watch the address
+    over time.
+  - *Revisit* if a "delete customer" route is ever added. Delete and re-add
+    would turn the one bit into a repeatable "was this address active
+    since yesterday?".
+- **The default due date is on Stockholm's calendar** (low), not the
+  browser's: the invoice is Swedish, and the PDF already prints its dates
+  in Stockholm time. Two steps: today's date in Stockholm
+  (`toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })`), then
+  whole days added in UTC, which has no daylight-saving jumps. The tests
+  use fixed instants (`2026-12-09T23:30:00Z` is already the 10th in
+  Stockholm) and run each one with the process's `TZ` set to UTC, Los
+  Angeles, Kiritimati (UTC+14) and Stockholm. Otherwise a version that
+  forgot the zone would still pass on a machine that happens to be in
+  Sweden, like this one.
+- **A 500-character word with no spaces is broken, not clipped** (low).
+  Added as one of the 200 lines in the render-and-send test. react-pdf
+  hyphenates it at the column edge, so each broken line ends in a "-" that
+  was not typed, and draws all 500 characters in order over about a dozen
+  lines. Nothing is cut off. Worth knowing for a reference typed as one
+  long string: the printed hyphens are layout, not part of it.
+- **Found while doing it — the tests' PDF reader skipped pages.** The
+  footer check ("every page names its document") failed about one run in
+  ten: 8 of 9 pages. One page's text was missing entirely. `pdfText` cut
+  each stream at the next `\r?\nendstream`, so a compressed stream whose
+  last byte happened to be 0x0D lost that byte. Inflating then failed, and
+  the page was skipped without a word. Which byte comes last depends on the
+  content, here the test organization's random organisationsnummer. The
+  reader now reads each stream by its dictionary's `/Length`, and a test
+  builds a stream that ends in 0x0D (it failed before the fix). The
+  application was never affected; only the tests' reading of its PDFs.
+- **The freeze triggers rely on RLS not applying to the app** (low). They
+  are SECURITY INVOKER, so a look-up inside them runs as the app's role.
+  Two of them read `"Invoice"`, with opposite failure modes. If RLS ever hid
+  invoices from that role, `invoice_item_frozen`'s `EXISTS` would find no
+  issued invoice and **allow** every line change (fails open), and
+  `issued_document_of_issued_invoice`'s `NOT EXISTS` would refuse every
+  archive (fails closed). `invoice_issued_frozen`, which the review also
+  named, reads no other row: it compares the row's own OLD and NEW, which
+  RLS does not filter. Today the app's role bypasses RLS (`postgres` with
+  BYPASSRLS on Supabase, the table owner elsewhere; ADR 54). Two changes
+  would break that: `FORCE ROW LEVEL SECURITY`, which binds even the
+  owner, or the per-tenant RLS this ADR keeps as future hardening. A test
+  now asks Postgres directly: `row_security_active('"Invoice"')` must be
+  false for the app's role. In a scratch transaction it was shown to be
+  true for a role without the bypass, which then saw 0 of 22 invoices.
+  Anyone adding per-tenant RLS must make these triggers SECURITY DEFINER,
+  owned by a role that bypasses it, and keep `SET search_path = ''`.
+- **The sign-in marker cannot stall a login indefinitely** (low).
+  `markSignedIn` is awaited inside `login()`. It is one UPDATE through the
+  app's pool, so Postgres's `statement_timeout` of 15 s (ADR 51) cancels it,
+  including time spent waiting for a row lock. Getting a pooled connection
+  is bounded separately, at 5 s. The catch around it turns a timeout into a
+  logged miss, not a failed login. No new timeout was needed. A test now
+  asks the app's own client for `SHOW statement_timeout` (`15s`), so a pool
+  built without the setting fails CI.
 
 **Not deployed yet:** phase 4 closes the wrong-seller gap, so nothing
 scoped is left printing another tenant's details. The release still waits
@@ -2006,7 +2103,9 @@ for phase 6 (two-org demo, wipe guard). No deploy between phases.
 
 **Checklist for every future tenant table** (each one, every time):
 `organizationId` NOT NULL · composite foreign key to its tenant parent ·
-index leading with `organizationId` · RLS line in the migration (ADR 54) ·
+index leading with `organizationId` · RLS line in the migration (ADR 54;
+the app's role must stay outside it — the freeze triggers' look-ups into
+`"Invoice"` assume so, see round 9) ·
 `cleanupOrganizations` (tests) and `wipeEverything` (demo) updated · a row in
 the cross-tenant isolation suite.
 

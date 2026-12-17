@@ -301,13 +301,22 @@ export function NewInvoicePage() {
 
 /**
  * Today plus the company's payment terms (30 days until they load — the
- * common Swedish default), as YYYY-MM-DD in the admin's own time zone.
- * Not toISOString(): that is UTC, and in Sweden between midnight and 01:00
- * (02:00 in summer) it is still yesterday there — the default came out a
- * day short.
+ * common Swedish default), as YYYY-MM-DD on Stockholm's calendar.
+ *
+ * Stockholm, not the browser's zone: the invoice is Swedish, the PDF prints
+ * its dates on Stockholm's calendar (ADR 56, phase 4), and an admin
+ * travelling — or a laptop left on UTC — must not issue an invoice due a
+ * day off. Not toISOString() either: that is UTC, and between midnight and
+ * 01:00 (02:00 in summer) UTC is still on yesterday.
+ *
+ * Two steps: find today's DATE in Stockholm, then add whole days to that
+ * date in UTC. UTC has no daylight-saving jumps, so "+30 days" is always 30
+ * calendar days, whatever clocks did in between.
  */
-export function defaultDueDate(termsDays: number, today = new Date()): string {
-  const date = new Date(today)
-  date.setDate(date.getDate() + termsDays)
-  return date.toLocaleDateString('sv-SE')
+export function defaultDueDate(termsDays: number, now = new Date()): string {
+  const [year, month, day] = now
+    .toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })
+    .split('-')
+    .map(Number)
+  return new Date(Date.UTC(year, month - 1, day + termsDays)).toISOString().slice(0, 10)
 }

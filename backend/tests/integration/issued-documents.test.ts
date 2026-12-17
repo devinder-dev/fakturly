@@ -11,6 +11,7 @@
 import { describe, test, expect, beforeAll, beforeEach, afterAll, spyOn } from 'bun:test'
 import * as reactPdf from '@react-pdf/renderer'
 import { createHash } from 'node:crypto'
+import { deflateSync } from 'node:zlib'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import type { FastifyInstance } from 'fastify'
@@ -643,6 +644,13 @@ const longLines = (n: number, length = 500) =>
 
 const pageCount = (bytes: Uint8Array) => (Buffer.from(bytes).toString('latin1').match(/\/Type \/Page[^s]/g) ?? []).length
 
+/**
+ * One "word" of 500 characters — the validator's maximum — with no space
+ * for a line break: 50 numbered chunks, "00abcdefgh01abcdefgh…", so a
+ * missing piece shows exactly where the text was cut.
+ */
+const UNBROKEN_500 = Array.from({ length: 50 }, (_, i) => `${String(i).padStart(2, '0')}abcdefgh`).join('')
+
 describe('📏 every invoice the validator accepts renders (round 8)', () => {
   // Many downloads and sends in one file: the per-caller limit and the
   // customer's daily invoice-email budget are reset for each test.
@@ -655,10 +663,14 @@ describe('📏 every invoice the validator accepts renders (round 8)', () => {
   // when the tree holds a `render` prop, and from page 11 on that pass
   // throws. The footer's "Sida X av Y" was the only one, and is gone.
   test.each([40, 200])('%i lines of 500 characters: previewed, sent, archived and served', async (lines) => {
+    const items = longLines(lines)
+    // On 200 lines, one of them is a single 500-character word: nothing for
+    // the line breaker to break on (round 9).
+    if (lines === 200) items[100] = { ...items[100]!, description: UNBROKEN_500 }
     const created = await asAdmin()('POST', '/invoices', {
       clientId: customer.id,
       dueDate: '2027-01-31T00:00:00.000Z',
-      items: longLines(lines)
+      items
     })
     expect(created.statusCode).toBe(201)
     const id: string = created.json().invoice.id
@@ -679,8 +691,42 @@ describe('📏 every invoice the validator accepts renders (round 8)', () => {
     const { invoiceNumber } = send.json().invoice
     const named = pdfText(served).split(invoiceNumber).length - 1
     expect(named).toBeGreaterThanOrEqual(pages)
+    if (lines === 200) {
+      // The unbroken word: react-pdf BREAKS it, it does not clip it. It
+      // hyphenates — each broken line ends in a "-" that was not typed
+      // ("…abcde-" / "fgh…") — and every one of the 500 characters is
+      // drawn, in order, over a dozen lines of the description column.
+      const drawn = pdfText(served).split(' | ')
+      const lineParts = drawn.filter((piece) => piece.includes('abcdefgh'))
+      expect(lineParts.length).toBeGreaterThan(1) // broken over lines…
+      expect(lineParts.some((piece) => piece.endsWith('-'))).toBe(true) // …with hyphens…
+      const rejoined = drawn.map((piece) => piece.replace(/-$/, '')).join('')
+      expect(rejoined).toContain(UNBROKEN_500) // …and nothing cut off
+    }
     await clearInvoiceEmailBudgets()
   }, 30_000)
+
+  test('🔍 the tests\' PDF reader reads a page whose compressed stream ends in a \\r byte', () => {
+    // Found in round 9: the footer check above failed about one run in
+    // ten — 8 of 9 pages named. One page's text was missing entirely. The
+    // reader cut each stream at "\\r?\\nendstream", so a stream whose last
+    // compressed byte happened to be 0x0D lost it, failed to inflate, and
+    // the page was skipped in silence. Which byte comes last depends on
+    // the content (here: the random organisationsnummer). The stream's
+    // own /Length says where it ends; the reader now uses it.
+    let text = ''
+    let data = Buffer.alloc(0)
+    for (let n = 0; data.at(-1) !== 0x0d; n++) {
+      text = `Sida ${n}`
+      data = deflateSync(`BT /F1 12 Tf 72 720 Td <${Buffer.from(text, 'latin1').toString('hex')}> Tj ET`)
+    }
+    const pdf = Buffer.concat([
+      Buffer.from(`%PDF-1.3\n4 0 obj\n<<\n/Length ${data.length}\n/Filter /FlateDecode\n>>\nstream\n`, 'latin1'),
+      data,
+      Buffer.from('\nendstream\nendobj\n', 'latin1')
+    ])
+    expect(pdfText(pdf)).toBe(text)
+  })
 
   test('📜 the template holds no dynamic node — the one thing that brings the crash back', async () => {
     // A grep, like the archive's: `render={…}` (or a render prop passed any

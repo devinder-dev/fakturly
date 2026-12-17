@@ -13,6 +13,12 @@
 //   3. The API's Swedish messages are shown as they come: a wrong bankgiro
 //      check digit under the bankgiro field, a 403 or a 429 as a whole.
 //      The page does not re-validate; the API is the one rule.
+//
+// And one rule of its own: the form diffs against what it was FILLED FROM
+// (a baseline taken at mount and after each save), never against the live
+// query. A refetch can bring another admin's change; diffed against live
+// data, every field they changed would look changed here and the PATCH
+// would write the old value back.
 
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
@@ -116,12 +122,27 @@ export function changesBetween(organization: Organization, draft: Draft): Organi
 
 const FIELDS = ['address', 'email', 'vatNumber', 'bankgiro', 'fSkatt', 'paymentTermsDays'] as const
 
+/**
+ * Has the live organization moved away from the baseline, in a field this
+ * form shows? Asked with the same rule as the PATCH (`changesBetween`), so
+ * "different" means one thing on this page. Fields, not `updatedAt`: a
+ * change made and then undone, or an operator's rename (the name is shown
+ * live above the form), leaves nothing stale in the form.
+ */
+export function isStale(live: Organization, baseline: Organization): boolean {
+  return Object.keys(changesBetween(live, draftOf(baseline))).length > 0
+}
+
 function SettingsForm({ organization, readOnly }: { organization: Organization; readOnly: boolean }) {
   const queryClient = useQueryClient()
+  // What the draft was filled from. Not the `organization` prop: that is
+  // the live query, and a refetch would move it under the admin's feet.
+  const [baseline, setBaseline] = useState<Organization>(organization)
   const [draft, setDraft] = useState<Draft>(() => draftOf(organization))
   const [saved, setSaved] = useState(false)
-  const changes = changesBetween(organization, draft)
+  const changes = changesBetween(baseline, draft)
   const hasChanges = Object.keys(changes).length > 0
+  const stale = isStale(organization, baseline)
 
   const save = useMutation({
     mutationFn: () => api.patch<{ organization: Organization }>('/organization', changes),
@@ -129,7 +150,9 @@ function SettingsForm({ organization, readOnly }: { organization: Organization; 
       // The sidebar and the new-invoice form read the same query.
       queryClient.setQueryData(ORGANIZATION_KEY, result.organization)
       // Start again from what the API stored — its spelling of a bankgiro
-      // ("5050-1055"), not what was typed ("50501055").
+      // ("5050-1055"), not what was typed ("50501055"), and another
+      // admin's change if there was one: the response is the whole row.
+      setBaseline(result.organization)
       setDraft(draftOf(result.organization))
       setSaved(true)
     }
@@ -155,6 +178,15 @@ function SettingsForm({ organization, readOnly }: { organization: Organization; 
         {/* A disabled fieldset disables every input in it, natively. */}
         <fieldset disabled={readOnly} className="space-y-4">
           <legend className="mb-2 text-lg font-medium text-slate-900">Uppgifter på fakturan</legend>
+
+          {/* Someone else saved since this form was filled. The form keeps
+              what it shows — a save sends only this admin's own edits — but
+              says that what it shows is no longer the whole truth. */}
+          {stale && (
+            <p className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+              Uppgifterna har ändrats sedan du öppnade sidan – ladda om sidan för att se dem.
+            </p>
+          )}
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
