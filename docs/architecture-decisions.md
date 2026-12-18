@@ -648,10 +648,11 @@ last reset, and if so queues one reset on the same queue as the nightly job
 - *One job per demo day:* the job id is the demo day (a day that turns at
   03:00), so many boots queue one reset. A calendar-day id would drop a
   needed reset when boots come at 01:00 and 04:00 on the same date.
-- *Accepted:* the check is not awaited, so the server listens at once. A
-  login in the ~10–20 seconds the reset takes after a cold start can fail
-  once. The other choice, rebuilding before listening, would add that time
-  to every cold start that needs a rebuild.
+- *Accepted:* the check is not awaited, so the server listens at once. For
+  about a minute after a cold start (55 s measured on Render on 2026-12-18)
+  a login can fail or show a half-built demo while the reset runs. The other
+  choice, rebuilding before listening, would add that minute to every cold
+  start that needs a rebuild.
 - *Honest log:* BullMQ ignores a duplicate id silently, so the catch-up asks
   the queue first and logs `already-queued` with the job's state.
   `completed`/`failed` while still stale means today's reset ran and the
