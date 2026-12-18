@@ -14,6 +14,7 @@
 import { describe, test, expect, beforeAll } from 'bun:test'
 import { randomInt } from 'node:crypto'
 import { resetDemoData, DEMO_ACCOUNTS, DEMO_ORG_NUMBERS } from '../../src/demo/seed.ts'
+import { lastDemoResetAt } from '../../src/demo/catchUp.ts'
 import {
   prisma,
   pdfText,
@@ -51,12 +52,25 @@ async function login(email: string, password: string) {
 
 describe.skipIf(!allowed)('resetDemoData', () => {
   let summary: Summary
+  let resetStartedAt: Date
 
   beforeAll(async () => {
+    resetStartedAt = new Date()
     // The opt-out: this database is shared with every other test file, and
     // a company one of them left behind must not stop the run. Refusing is
     // the default, and is tested below.
     summary = await resetDemoData(NOW, { allowUnknownOrganizations: true })
+  })
+
+  test('⏰ a finished reset is what the boot catch-up reads as "last reset": the real moment it ran', async () => {
+    // NOW above is a pretend date for the dataset; the logins' createdAt is
+    // the database's own clock. The catch-up must see the real moment, or a
+    // fresh demo would look months old and be rebuilt on every boot.
+    const lastResetAt = await lastDemoResetAt()
+    expect(lastResetAt).not.toBeNull()
+    const toleranceMs = 5_000 // same machine, but two clocks (Bun and Postgres)
+    expect(lastResetAt!.getTime()).toBeGreaterThanOrEqual(resetStartedAt.getTime() - toleranceMs)
+    expect(lastResetAt!.getTime()).toBeLessThanOrEqual(Date.now() + toleranceMs)
   })
 
   test('🏢 two companies, in seeding order, and nothing else', async () => {

@@ -9,6 +9,7 @@ import { getOverdueQueue, getDemoResetQueue } from './queues.ts'
 import { startOverdueWorker } from './workers/overdue.worker.ts'
 import { startEmailWorker } from './workers/email.worker.ts'
 import { startDemoResetWorker } from './workers/demoReset.worker.ts'
+import { catchUpDemoReset } from '../demo/catchUp.ts'
 import { env } from '../lib/env.ts'
 import type { Worker } from 'bullmq'
 
@@ -96,6 +97,24 @@ export function startBackgroundJobs(): BackgroundJobs {
       )
     )
     console.log(`[scheduler] DEMO MODE — nightly reset scheduled: ${DEMO_RESET_CRON} (${TIMEZONE})`)
+
+    // A sleeping free instance is never awake at 03:00, so the cron above
+    // may never fire. Every boot is awake: rebuild here if the data is stale
+    // (demo/catchUp.ts). Not awaited: listening must not wait for the
+    // database. The price is a short window after a cold start in which a
+    // login can meet the wipe. Accepted for a demo.
+    void catchUpDemoReset()
+      .then((outcome) => {
+        console.log('[scheduler] DEMO MODE — boot catch-up', {
+          ...outcome,
+          lastResetAt: outcome.lastResetAt?.toISOString() ?? null
+        })
+      })
+      .catch((error: unknown) => {
+        console.error('[scheduler] demo catch-up failed', {
+          error: error instanceof Error ? error.message : String(error)
+        })
+      })
   }
 
   return { workers, tasks }
