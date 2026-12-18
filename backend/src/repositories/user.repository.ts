@@ -113,3 +113,18 @@ export async function findAdminsOfOrganization(
     orderBy: { createdAt: 'asc' }
   })
 }
+
+/**
+ * When each of these logins was created, for the ones that exist.
+ *
+ * The demo's boot catch-up (demo/catchUp.ts) reads its own accounts with
+ * this: every reset deletes and recreates them, so their createdAt is the
+ * moment of the last reset. A missing email is simply absent from the
+ * result; the caller decides what a gap means.
+ */
+export async function findCreatedAtByEmails(emails: readonly string[]): Promise<{ email: string; createdAt: Date }[]> {
+  return prisma.user.findMany({
+    where: { email: { in: [...emails] } },
+    select: { email: true, createdAt: true }
+  })
+}

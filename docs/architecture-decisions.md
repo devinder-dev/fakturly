@@ -629,6 +629,40 @@ The API decides whether it is a demo; the frontend asks `GET /demo` and shows
 the buttons only if it answers. One source of truth, and no credentials in a
 JavaScript bundle that is not in demo mode.
 
+**Amendment 2026-12-18: the reset also runs on boot when the data is
+stale.** The 03:00 cron only fires in a process that is awake, and Render's
+free instance sleeps after 15 minutes without traffic. The live demo went
+unreset from 2026-10-12 to 2026-12-18, so after the multi-tenancy deploy it
+still had one company and the second company's login button failed. Now
+every boot in `DEMO_MODE` (a visitor, the daily keep-awake ping, a deploy)
+asks `src/demo/staleness.ts` whether a 03:00 Stockholm has passed since the
+last reset, and if so queues one reset on the same queue as the nightly job
+(`src/demo/catchUp.ts`).
+- *Last reset* is the oldest `createdAt` of the three demo logins, read from
+  the database (every reset recreates them; a missing one means a broken
+  demo, which is always rebuilt). Not a Redis key: Render's Key Value may
+  evict keys, and a lost marker would mean a wipe on every boot.
+- *Not "older than 24 hours":* the daily ping lands at roughly the same time
+  each day, so 23 h 59 min apart is common and a 24-hour rule would skip
+  every second day.
+- *One job per demo day:* the job id is the demo day (a day that turns at
+  03:00), so many boots queue one reset. A calendar-day id would drop a
+  needed reset when boots come at 01:00 and 04:00 on the same date.
+- *Accepted:* the check is not awaited, so the server listens at once. A
+  login in the ~10–20 seconds the reset takes after a cold start can fail
+  once. The other choice, rebuilding before listening, would add that time
+  to every cold start that needs a rebuild.
+- *Honest log:* BullMQ ignores a duplicate id silently, so the catch-up asks
+  the queue first and logs `already-queued` with the job's state.
+  `completed`/`failed` while still stale means today's reset ran and the
+  demo is broken anyway; the next demo day tries again (re-adding on every
+  boot could repeat a failing wipe on every wake-up).
+- *Accepted (review, 2026-12-18):* a job queued just before the process dies
+  runs on a later boot with its old `runAt`, so that dataset is dated a day
+  or more back until the next demo day. And the scheduler's two lines that
+  call the catch-up have no test of their own (testing them means starting
+  real workers and cron); the logic they call is covered.
+
 ---
 
 ## 37. The dashboard reads the ledger, not the invoices

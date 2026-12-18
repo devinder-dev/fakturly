@@ -112,10 +112,17 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 > The landing page will feel slow the first time someone opens it. If that
 > matters for a demo, the Starter plan removes it.
 >
-> **The nightly reset needs the process alive at 03:00.** A spun-down service
-> runs no cron. Either keep it awake with an external ping every 10 minutes
-> (cron-job.org, UptimeRobot), or run `bun run seed:demo` from the Render
-> shell before showing the demo. For a free tier the ping is the honest option.
+> **A sleeping service misses the 03:00 reset, so it catches up on boot.**
+> A spun-down service runs no cron. On every start in `DEMO_MODE` the API
+> checks whether a 03:00 Stockholm has passed since the last reset (or a demo
+> login is missing) and, if so, queues one reset (ADR 36, amendment
+> 2026-12-18). Any wake-up refreshes the demo: a visitor, the daily
+> keep-awake workflow, a deploy. Look for
+> `[scheduler] DEMO MODE — boot catch-up { result: "queued" … }` and then
+> `[demo-reset] job completed` in the logs. `result: "already-queued"` with
+> `existingState: "failed"` means today's reset failed: read the
+> `[demo-reset] job failed` line. A login in the first 10–20 seconds after
+> such a cold start can fail once while the reset runs.
 >
 > **Ping `/health`, never `/health/ready`.** `/health/ready` runs a database
 > query. Neon's free plan has a monthly compute quota and only stops using it
