@@ -121,8 +121,9 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 > `[scheduler] DEMO MODE — boot catch-up { result: "queued" … }` and then
 > `[demo-reset] job completed` in the logs. `result: "already-queued"` with
 > `existingState: "failed"` means today's reset failed: read the
-> `[demo-reset] job failed` line. A login in the first 10–20 seconds after
-> such a cold start can fail once while the reset runs.
+> `[demo-reset] job failed` line. For about a minute after such a cold start
+> (55 s measured on 2026-12-18) a login can fail or show a half-built demo
+> while the reset runs.
 >
 > **Ping `/health`, never `/health/ready`.** `/health/ready` runs a database
 > query. Neon's free plan has a monthly compute quota and only stops using it
