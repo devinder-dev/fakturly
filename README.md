@@ -22,7 +22,9 @@ Not a CRUD tutorial — every decision is documented with its reasoning and the 
 
 > [!TIP]
 > **Live demo: [fakturly-app.vercel.app](https://fakturly-app.vercel.app)** —
-> press *Som administratör* on the landing page. API reference at
+> press *Som administratör – Fakturly Demo AB* on the landing page. There are
+> two demo companies: each admin sees only their own, and the demo customer
+> buys from both. API reference at
 > [fakturly-api.onrender.com/docs](https://fakturly-api.onrender.com/docs).
 > The dataset resets every night. The API runs on a free tier and takes up
 > to a minute to wake after fifteen idle minutes — the first click can be slow.
@@ -32,11 +34,13 @@ Not a CRUD tutorial — every decision is documented with its reasoning and the 
 
 ## What it is
 
-Two portals over one ledger.
+Two portals over one ledger, for many companies on one deployment: every
+row belongs to an organization, and each has its own invoice series
+([ADR 56](docs/architecture-decisions.md)).
 
 | Admin portal | Client portal |
 |---|---|
-| Dashboard from the ledger, clients, invoices with VAT per line | Own invoices only — scoped in the query, not the browser |
+| Dashboard from the ledger, clients, invoices with VAT per line | Own invoices only, from every seller they buy from — scoped in the query, not the browser |
 | Send, remind (statutory fee, once), credit (kreditfaktura), Stripe payment link | Status, amount due with interest, PDF download |
 | Kundreskontra, momsrapport, SIE 4 export, CSV | |
 | Audit log, per-invoice ledger and event trail | |
@@ -164,7 +168,7 @@ cd backend
 cp .env.example .env                       # defaults work locally; Stripe and Resend are stubbed
 bun install
 bunx prisma migrate deploy
-bun run seed:demo                          # a year of invoices, two demo logins
+bun run seed:demo                          # two companies, a year of invoices, three demo logins
 DEMO_MODE=true bun run dev                 # http://localhost:3000, docs at /docs
 
 cd ../frontend
@@ -172,9 +176,14 @@ bun install
 bun run dev                                # http://localhost:5173
 ```
 
-Open the landing page and press **Som administratör**. The demo login is
-`admin@demo.fakturly.se` / `demo-admin-fakturly-2026`; the client is
-`kund@demo.fakturly.se` / `demo-kund-fakturly-2026`.
+Open the landing page and press **Som administratör – Fakturly Demo AB**.
+The demo logins:
+
+| Who | Email | Password |
+|---|---|---|
+| Admin, Fakturly Demo AB | `admin@demo.fakturly.se` | `demo-admin-fakturly-2026` |
+| Admin, Bergström Konsult AB | `bergstrom@demo.fakturly.se` | `demo-bergstrom-fakturly-2026` |
+| Customer of both (Nordström Bygg AB) | `kund@demo.fakturly.se` | `demo-kund-fakturly-2026` |
 
 Deploying to Render + Neon + Vercel is one Blueprint and one page of
 instructions: [`docs/deployment.md`](docs/deployment.md).

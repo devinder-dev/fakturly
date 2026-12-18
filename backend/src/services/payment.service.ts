@@ -6,18 +6,23 @@
 import {
   createCheckoutSession,
   expireCheckoutSession,
+  type ExpireOutcome,
   type StripeEvent,
   isStripeConfigured
 } from '../lib/stripe.ts'
+import { captureException } from '../lib/sentry.ts'
 import * as invoiceRepository from '../repositories/invoice.repository.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
+import * as organizationRepository from '../repositories/organization.repository.ts'
 import * as webhookEventRepository from '../repositories/webhookEvent.repository.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
-import { sendPaymentConfirmationEmail } from './email.service.ts'
+import { sendPaymentConfirmationEmail, sellerOf } from './email.service.ts'
 import { env } from '../lib/env.ts'
+import { redis } from '../lib/redis.ts'
 import { totalDueOre } from '../lib/money.ts'
 import { NotFoundError, BusinessRuleError } from '../lib/errors.ts'
 import type { RequestContext } from './auth.service.ts'
+import type { Actor } from '../types/auth.ts'
 
 // ─────────────────────────────────────────────────────────────
 // Creating a payment link
@@ -38,10 +43,10 @@ export type PaymentLink = {
  */
 export async function createPaymentLink(
   invoiceId: string,
-  actingAdminId: string,
+  actor: Actor,
   context: RequestContext = {}
 ): Promise<PaymentLink> {
-  const invoice = await invoiceRepository.findInvoiceById(invoiceId)
+  const invoice = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
   if (!invoice) {
     throw new NotFoundError('Fakturan')
   }
@@ -62,7 +67,16 @@ export async function createPaymentLink(
     throw new BusinessRuleError('Fakturan är krediterad och kan inte betalas')
   }
 
-  const client = await clientRepository.findClientById(invoice.clientId)
+  // Stripe said an earlier link was paid, and the webhook that marks the
+  // invoice PAID has not landed yet. Until it does (or the marker lapses),
+  // no new link: the customer would be shown "pay" for an invoice they
+  // just paid. After the PAID check above, so once the webhook lands the
+  // answer is the precise "already paid".
+  if ((await redis.exists(settlingKey(invoice.id))) === 1) {
+    throw settling()
+  }
+
+  const client = await clientRepository.findClientById(actor.organizationId, invoice.clientId)
   if (!client) {
     throw new NotFoundError('Kunden')
   }
@@ -73,6 +87,7 @@ export async function createPaymentLink(
 
   const session = await createCheckoutSession({
     invoiceId: invoice.id,
+    organizationId: invoice.organizationId,
     invoiceNumber: invoice.invoiceNumber,
     amountOre,
     currency: invoice.currency,
@@ -81,25 +96,98 @@ export async function createPaymentLink(
     cancelUrl: `${env.FRONTEND_URL}/invoices/${invoice.id}?payment=cancelled`
   })
 
-  // Any earlier checkout link for this invoice stops working. Without this,
-  // two links stay payable for 24 hours and a customer who opens both pays
-  // twice — the second payment then lands as "unapplied" below.
-  if (invoice.stripePaymentId?.startsWith('cs_')) {
-    await expireCheckoutSession(invoice.stripePaymentId)
+  // Stored only if the invoice still looks as it did when the amount was
+  // computed: same stored link, same fees (see the repository: a
+  // compare-and-swap).
+  const attached = await invoiceRepository.attachCheckoutSession(actor.organizationId, invoice.id, session.id, {
+    stripePaymentId: invoice.stripePaymentId,
+    lateFeeOre: invoice.lateFeeOre,
+    reminderFeeOre: invoice.reminderFeeOre
+  })
+  if (!attached) {
+    // Lost a race: paid or credited since the checks above, another request
+    // stored its link first, or a fee changed the amount. Either way the
+    // link made here must never be payable — a second payment is money we
+    // would have to refund. One message for all: trying again gives the
+    // precise answer.
+    await expireOrReport(session.id, actor, context)
+    throw changedMeanwhile()
   }
 
-  await invoiceRepository.attachCheckoutSession(invoice.id, session.id)
+  // Ours is stored, so the link it replaced stops working. Without this,
+  // two links stay payable for 24 hours and a customer who opens both pays
+  // twice — the second payment then lands as "unapplied" below. Only the
+  // request that won the swap expires it, and only after winning.
+  let replaced: ExpireOutcome = 'expired'
+  if (invoice.stripePaymentId?.startsWith('cs_')) {
+    replaced = await expireOrReport(invoice.stripePaymentId, actor, context)
+  }
+
+  // The old link could have been paid in the gap between our read and its
+  // expiry. Stripe says so directly ('paid' — even before the webhook lands),
+  // or the webhook has already marked the invoice. Either way it is settled,
+  // and the link just stored must not take a second payment.
+  const now = await invoiceRepository.findInvoiceById(actor.organizationId, invoice.id)
+  if (replaced === 'paid') {
+    await expireOrReport(session.id, actor, context)
+    // Paid, but not yet recorded: remember it, so a retry a second from now
+    // is not handed a fresh link before the webhook arrives (round 7).
+    await redis.set(settlingKey(invoice.id), '1', 'EX', SETTLING_SECONDS)
+    throw settling()
+  }
+  if (!now || (now.status !== 'SENT' && now.status !== 'OVERDUE')) {
+    await expireOrReport(session.id, actor, context)
+    throw changedMeanwhile()
+  }
 
   await record({
     action: AuditAction.PAYMENT_LINK_CREATED,
     resource: AuditResource.INVOICE,
-    userId: actingAdminId,
+    userId: actor.userId,
+    organizationId: actor.organizationId,
     resourceId: invoice.id,
     ipAddress: context.ip,
     userAgent: context.userAgent
   })
 
   return { url: session.url, sessionId: session.id }
+}
+
+const changedMeanwhile = () => new BusinessRuleError('Fakturan ändrades medan länken skapades. Försök igen.')
+
+/**
+ * "A payment for this invoice is on its way." Stripe's webhook normally
+ * lands within seconds; it retries for days if we were down. Thirty minutes
+ * covers the ordinary case, and after it the normal checks apply again — a
+ * link whose payment then failed must not block the invoice for ever.
+ */
+const SETTLING_SECONDS = 30 * 60
+const settlingKey = (invoiceId: string) => `fakturly:checkout:settling:${invoiceId}`
+const settling = () => new BusinessRuleError('Betalningen registreras – försök igen om en stund.')
+
+/**
+ * Expires a session, and makes a failure impossible to miss. A link that
+ * should be dead but may still take money needs a person: the audit row,
+ * filed under the organization, is what its admin sees; the error goes to
+ * the logs and to Sentry for the operator. Retrying by itself (a BullMQ
+ * job) is wave 2's Payments v2 — see ADR 56.
+ */
+async function expireOrReport(sessionId: string, actor: Actor, context: RequestContext): Promise<ExpireOutcome> {
+  const outcome = await expireCheckoutSession(sessionId)
+  if (outcome === 'failed') {
+    console.error('[payments] a checkout link may still be payable — expire it by hand', { sessionId })
+    captureException(new Error('Checkout session could not be expired'), { sessionId })
+    await record({
+      action: AuditAction.PAYMENT_LINK_EXPIRE_FAILED,
+      resource: AuditResource.CHECKOUT_SESSION,
+      resourceId: sessionId,
+      userId: actor.userId,
+      organizationId: actor.organizationId,
+      ipAddress: context.ip,
+      userAgent: context.userAgent
+    })
+  }
+  return outcome
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -155,10 +243,34 @@ export async function handleStripeEvent(event: StripeEvent): Promise<WebhookOutc
     return { handled: false, reason: `payment_status:${session.payment_status}` }
   }
 
-  const invoice = await invoiceRepository.findInvoiceById(invoiceId)
+  // DELIBERATELY CROSS-TENANT (ADR 56). Stripe is one platform account for
+  // every organization and tells us an invoice id, nothing more — so the
+  // organization is learned from the row. Everything after this line is
+  // scoped to that organization.
+  const invoice = await invoiceRepository.findInvoiceByIdUnscoped(invoiceId)
   if (!invoice) {
     console.error('[payment] webhook references an unknown invoice', { invoiceId })
     return { handled: false, reason: 'unknown_invoice' }
+  }
+
+  // The session also records the organization it was created for. A
+  // mismatch means the invoice id in the metadata does not belong to the
+  // seller whose payment page took the money — never apply that. A session
+  // created before multi-tenancy has no organizationId; it can only be for
+  // the single organization that existed then, so it is accepted.
+  const sessionOrganizationId = session.metadata?.organizationId
+  if (sessionOrganizationId !== undefined && sessionOrganizationId !== invoice.organizationId) {
+    console.error('[payment] checkout session organization does not match the invoice — refund needed', {
+      invoiceId,
+      sessionId: session.id
+    })
+    await record({
+      action: AuditAction.PAYMENT_UNAPPLIED,
+      resource: AuditResource.INVOICE,
+      organizationId: invoice.organizationId,
+      resourceId: invoiceId
+    })
+    return { handled: false, reason: 'organization_mismatch' }
   }
 
   const expectedOre = totalDueOre(invoice)
@@ -180,7 +292,7 @@ export async function handleStripeEvent(event: StripeEvent): Promise<WebhookOutc
   // then mark paid where the status still allows it. A repeat delivery fails
   // the claim; a failure after the claim rolls it back so the retry works.
   const outcome = await webhookEventRepository.claimEventAndRun(event.id, event.type, (tx) =>
-    invoiceRepository.markPaidWithin(tx, invoiceId, {
+    invoiceRepository.markPaidWithin(tx, invoice.organizationId, invoiceId, {
       stripePaymentId: session.payment_intent ?? session.id,
       amountOre
     })
@@ -207,6 +319,7 @@ export async function handleStripeEvent(event: StripeEvent): Promise<WebhookOutc
     await record({
       action: AuditAction.PAYMENT_UNAPPLIED,
       resource: AuditResource.INVOICE,
+      organizationId: invoice.organizationId,
       resourceId: invoiceId
     })
     return { handled: false, reason: 'invoice_not_payable' }
@@ -217,14 +330,17 @@ export async function handleStripeEvent(event: StripeEvent): Promise<WebhookOutc
     resource: AuditResource.INVOICE,
     // No acting user: this was Stripe, not a person. userId stays null, which
     // the audit schema allows precisely for events with no human actor.
+    organizationId: invoice.organizationId,
     resourceId: invoiceId
   })
 
-  const client = await clientRepository.findClientById(paid.clientId)
-  if (client) {
+  const client = await clientRepository.findClientById(invoice.organizationId, paid.clientId)
+  const organization = await organizationRepository.findOrganizationById(invoice.organizationId)
+  if (client && organization) {
     await sendPaymentConfirmationEmail({
       to: client.email,
       clientName: client.name,
+      seller: sellerOf(paid, organization),
       invoiceNumber: paid.invoiceNumber,
       amountOre,
       currency: paid.currency,

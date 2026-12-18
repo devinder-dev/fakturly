@@ -21,6 +21,7 @@ import { loginSchema, setPasswordSchema, createClientSchema } from '../validator
 import { updateClientSchema, listQuerySchema } from '../validators/client.validator.ts'
 import { createInvoiceSchema, invoiceListQuerySchema } from '../validators/invoice.validator.ts'
 import { agingQuerySchema, vatQuerySchema, sieQuerySchema } from '../validators/report.validator.ts'
+import { updateOrganizationSchema } from '../validators/organization.validator.ts'
 import { env } from '../lib/env.ts'
 
 type JsonSchema = Record<string, unknown>
@@ -93,7 +94,7 @@ const components = {
           properties: {
             code: {
               type: 'string',
-              enum: ['VALIDATION_ERROR', 'INVALID_CREDENTIALS', 'UNAUTHENTICATED', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'RATE_LIMITED', 'BUSINESS_RULE', 'INTERNAL_ERROR']
+              enum: ['VALIDATION_ERROR', 'INVALID_CREDENTIALS', 'UNAUTHENTICATED', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'RATE_LIMITED', 'SERVICE_BUSY', 'BUSINESS_RULE', 'DOCUMENT_UNAVAILABLE', 'INTERNAL_ERROR']
             },
             message: { type: 'string', description: 'Swedish, for display' },
             requestId: { type: 'string', description: 'Quote this when reporting a problem' },
@@ -108,7 +109,13 @@ const components = {
       properties: {
         id: { type: 'string' },
         email: { type: 'string' },
-        role: { type: 'string', enum: ['ADMIN', 'CLIENT'] }
+        role: { type: 'string', enum: ['ADMIN', 'CLIENT'] },
+        organization: {
+          type: 'object',
+          nullable: true,
+          description: 'ADMIN: the organization they work for — its id is also the `org` claim of the access token. CLIENT: null; a customer login belongs to no organization, and its sellers are listed at GET /clients/me.',
+          properties: { id: { type: 'string' }, name: { type: 'string' } }
+        }
       }
     },
     Client: {
@@ -119,7 +126,11 @@ const components = {
         email: { type: 'string' },
         phone: { type: 'string', nullable: true },
         address: { type: 'string', nullable: true },
-        createdAt: { type: 'string', format: 'date-time' }
+        createdAt: { type: 'string', format: 'date-time' },
+        inviteAccepted: {
+          type: 'boolean',
+          description: "Only for an ADMIN (the list, GET and PATCH): whether the person has signed in since this organization added them — the clients page's \"inbjudan ej accepterad\". Per customer record, never the login's history with other sellers. Absent from POST's 201, from a customer's own view and from GET /clients/me."
+        }
       }
     },
     LedgerRow: {
@@ -141,7 +152,8 @@ const components = {
       description: 'Amounts are integer öre. The `formatted` strings are for display only.',
       properties: {
         id: { type: 'string' },
-        invoiceNumber: { type: 'string', example: '2026-0007', description: 'Unbroken yearly series, allocated server-side' },
+        invoiceNumber: { type: 'string', example: '2026-0007', description: 'Unbroken yearly series per organization, allocated server-side' },
+        seller: { type: 'object', description: 'The organization that issued the invoice', properties: { id: { type: 'string' }, name: { type: 'string' } } },
         clientId: { type: 'string' },
         status: { type: 'string', enum: ['DRAFT', 'SENT', 'PAID', 'OVERDUE', 'CREDITED'] },
         type: { type: 'string', enum: ['INVOICE', 'CREDIT_NOTE'] },
@@ -206,6 +218,26 @@ const json = (schema: JsonSchema, description = 'OK') => ({
 
 const invoiceResponse = json({ type: 'object', properties: { invoice: { $ref: '#/components/schemas/Invoice' } } })
 const clientResponse = json({ type: 'object', properties: { client: { $ref: '#/components/schemas/Client' } } })
+const organizationResponse = json({
+  type: 'object',
+  properties: {
+    organization: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        orgNumber: { type: 'string', example: '559123-4561' },
+        vatNumber: { type: ['string', 'null'], example: 'SE559123456101' },
+        address: { type: 'string' },
+        email: { type: 'string', description: 'Reply-To on every customer email' },
+        bankgiro: { type: ['string', 'null'] },
+        fSkatt: { type: 'boolean' },
+        paymentTermsDays: { type: 'integer' },
+        updatedAt: { type: 'string', format: 'date-time' }
+      }
+    }
+  }
+})
 
 const authed = [{ bearerAuth: [] }]
 const admin = { security: authed, responses: { 401: errorResponse('No or invalid token'), 403: errorResponse('Not an ADMIN') } }
@@ -233,7 +265,7 @@ export const paths: Record<string, Record<string, unknown>> = {
     }
   },
   '/auth/refresh': {
-    post: { tags: ['Auth'], summary: 'Rotate the refresh token and issue a new access token', description: 'Reads the httpOnly cookie. Reusing a rotated token revokes the whole token family.', responses: { 200: json({ type: 'object', properties: { accessToken: { type: 'string' } } }), 401: errorResponse('No valid refresh cookie') } }
+    post: { tags: ['Auth'], summary: 'Rotate the refresh token and issue a new access token', description: 'Reads the httpOnly cookie. Reusing a rotated token revokes the whole token family.', responses: { 200: json({ type: 'object', properties: { accessToken: { type: 'string' }, user: { $ref: '#/components/schemas/User' } } }, 'New access token in the body, rotated refresh token as an httpOnly cookie. The user (and organization) is re-read from the database.'), 401: errorResponse('No valid refresh cookie') } }
   },
   '/auth/logout': {
     post: { tags: ['Auth'], summary: 'Log out', description: 'Revokes the refresh token family and denylists the access token until it expires.', responses: { 204: { description: 'Logged out' } } }
@@ -258,23 +290,40 @@ export const paths: Record<string, Record<string, unknown>> = {
     },
     post: {
       tags: ['Clients'], summary: 'Provision a client', ...admin,
-      description: 'Creates the User and Client rows atomically and emails a set-password invite. There is no public registration. `role` is never accepted from the body.',
+      description: "Adds a customer to the caller's organization. A new address gets a login and a set-password invite; an address that already has a login (a customer of another seller) gets a customer record here and a notification. The 201 is identical either way, and carries no login id, so the response never reveals another organization's customers. There is no public registration. `role` and `organizationId` are never accepted from the body.",
       requestBody: { required: true, content: { 'application/json': { schema: fromZod(createClientSchema) } } },
-      responses: { ...admin.responses, 201: clientResponse, 409: errorResponse('Email already registered (message deliberately vague)') }
+      responses: { ...admin.responses, 201: clientResponse, 409: errorResponse('This organization already has a customer with that email (message deliberately vague)'), 429: errorResponse('Over the organization\'s 200 customer emails a day; nothing was created') }
     }
   },
   '/clients/me': {
-    get: { tags: ['Clients'], summary: "The caller's own client record", ...anyRole, responses: { ...anyRole.responses, 200: clientResponse, 403: errorResponse('The caller is an ADMIN, who has no client record') } }
+    get: { tags: ['Clients'], summary: "The caller's own customer records — one per seller", ...anyRole, responses: { ...anyRole.responses, 200: json({ type: 'object', properties: { clients: { type: 'array', items: { allOf: [{ $ref: '#/components/schemas/Client' }, { type: 'object', properties: { seller: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } } } }] } } } }), 403: errorResponse('The caller is an ADMIN, who has no customer records') } }
   },
   '/clients/{id}': {
     get: { tags: ['Clients'], summary: 'One client', ...anyRole, parameters: [idParam], description: "A client may read only their own record. Anyone else's answers 404, not 403, so ids cannot be enumerated.", responses: { ...anyRole.responses, 200: clientResponse, 404: errorResponse('Not found, or not yours') } },
     patch: { tags: ['Clients'], summary: 'Update a client', ...admin, parameters: [idParam], requestBody: { required: true, content: { 'application/json': { schema: fromZod(updateClientSchema) } } }, responses: { ...admin.responses, 200: clientResponse, 404: errorResponse('Not found') } }
   },
+  '/clients/{id}/resend-invite': {
+    post: {
+      tags: ['Clients'], summary: "Send a customer's invite again", ...admin, parameters: [idParam],
+      description: "One of the caller's own customers. If its login never set a password, a fresh set-password invite (the previous link stops working); if it did, the \"you are a customer of <seller>, log in as usual\" email again — no link, no password change. The answer is the same 202 either way, so it never reveals whether the address is an active customer of another seller. At most 3 per customer per hour, and it counts toward the organization's 200 customer emails a day. Audited under no organization: INVITE_SENT when a set-password link went out, LOGIN_REMINDER_SENT when it did not.",
+      responses: { ...admin.responses, 202: json({ type: 'object', properties: { status: { type: 'string', enum: ['accepted'] } } }), 404: errorResponse('Not found, or another organization\'s customer'), 429: errorResponse('Resent too often, or the daily customer-email cap; see Retry-After') }
+    }
+  },
+
+  '/organization': {
+    get: { tags: ['Organization'], summary: "The caller's own company details", ...admin, description: 'No id: the organization is the one in the caller\'s token.', responses: { ...admin.responses, 200: organizationResponse } },
+    patch: {
+      tags: ['Organization'], summary: "Edit the caller's own company details", ...admin,
+      description: 'Every field optional. Refused with 400: `orgNumber` (a different number is a different company), `name` (operator-only: the operator renames on request with `bun run org:rename`, audited as ORGANIZATION_CHANGED), and any key not in the schema. `vatNumber` must match the stored organisationsnummer; `null` removes it, as it does `bankgiro`, whose last digit must be a valid Luhn check digit. Line breaks, control and format characters and blank-looking fillers are refused. Changes reach drafts and invoices issued from now on — an issued invoice keeps the seller it was issued with. Audited as ORGANIZATION_UPDATED with each changed field (read under a row lock, so concurrent changes chain correctly). A change of email or bankgiro is emailed to every admin in full, and to the PREVIOUS company address without any admin-typed text; at most 5 such notices per organization a day — beyond that the change is saved and audited, the notice skipped. With DEMO_MODE on: 403.',
+      requestBody: { required: true, content: { 'application/json': { schema: fromZod(updateOrganizationSchema) } } },
+      responses: { ...admin.responses, 200: organizationResponse, 400: errorResponse('Invalid field, orgNumber or name sent, unknown key, or VAT number not matching'), 403: errorResponse('A customer token, or the public demo (DEMO_MODE)') }
+    }
+  },
 
   '/invoices': {
     get: {
       tags: ['Invoices'], summary: 'List invoices', ...anyRole, parameters: queryParams(invoiceListQuerySchema),
-      description: 'An ADMIN sees every invoice and may filter by clientId. A CLIENT is scoped to their own in the query itself; clientId is ignored.',
+      description: "An ADMIN sees every invoice of their organization and may filter by clientId. A CLIENT sees the issued invoices addressed to their own customer records, across every seller they buy from — never a DRAFT, even with status=DRAFT; clientId is ignored.",
       responses: { ...anyRole.responses, 200: json({ type: 'object', properties: { invoices: { type: 'array', items: { $ref: '#/components/schemas/Invoice' } }, pagination: { $ref: '#/components/schemas/Pagination' } } }) }
     },
     post: {
@@ -285,36 +334,36 @@ export const paths: Record<string, Record<string, unknown>> = {
     }
   },
   '/invoices/{id}': {
-    get: { tags: ['Invoices'], summary: 'One invoice, with its ledger', ...anyRole, parameters: [idParam], responses: { ...anyRole.responses, 200: invoiceResponse, 404: errorResponse('Not found, or not yours') } },
+    get: { tags: ['Invoices'], summary: 'One invoice, with its ledger', ...anyRole, parameters: [idParam], responses: { ...anyRole.responses, 200: invoiceResponse, 404: errorResponse('Not found, not yours, or — for a customer — still a draft') } },
     delete: { tags: ['Invoices'], summary: 'Delete a DRAFT', ...admin, parameters: [idParam], description: 'Drafts only. A sent invoice is in the legal number series and is corrected with a credit note instead.', responses: { ...admin.responses, 204: { description: 'Deleted' }, 422: errorResponse('Not a draft') } }
   },
   '/invoices/{id}/pdf': {
-    get: { tags: ['Invoices'], summary: 'The printable document', ...anyRole, parameters: [idParam], description: 'Rendered on every request from the invoice row. Contains every field mervärdesskattelagen requires, plus bankgiro and a Luhn-checked OCR reference.', responses: { ...anyRole.responses, 200: { description: 'application/pdf, inline', content: { 'application/pdf': { schema: { type: 'string', format: 'binary' } } } }, 404: errorResponse('Not found, or not yours') } }
+    get: { tags: ['Invoices'], summary: 'The printable document', ...anyRole, parameters: [idParam], description: 'An issued invoice or credit note is served from the archive: the exact bytes rendered and stored when it was issued (or, for one issued before the archive existed, on its first download), the same file for admin and customer, unchanged by anything that happens later. It shows the document as issued — payment, interest, a reminder fee or a later credit note are in the invoice\'s JSON and the portal, not on the PDF. A draft is rendered live (422 if it cannot be rendered). An issued document that has no archived copy yet and cannot be rendered answers 500 DOCUMENT_UNAVAILABLE with a Swedish message (reported to Sentry). Every page names its document in the footer. In DEMO_MODE every document carries a "not a real invoice" banner. Contains every field mervärdesskattelagen requires, plus bankgiro and a Luhn-checked OCR reference.', responses: { ...anyRole.responses, 200: { description: 'application/pdf, inline', content: { 'application/pdf': { schema: { type: 'string', format: 'binary' } } } }, 404: errorResponse('Not found, not yours, or — for a customer — still a draft'), 422: errorResponse('A draft whose PDF cannot be rendered'), 500: errorResponse('DOCUMENT_UNAVAILABLE: an issued document could not be rendered for its archive') } }
   },
   '/invoices/{id}/send': {
-    post: { tags: ['Invoices'], summary: 'DRAFT → SENT', ...admin, parameters: [idParam], description: 'The invoice becomes a financial document: the ledger row is written atomically with the status change, the customer is emailed, and the invoice can never be edited again.', responses: { ...admin.responses, 200: invoiceResponse, 422: errorResponse('Not a draft') } }
+    post: { tags: ['Invoices'], summary: 'DRAFT → SENT', ...admin, parameters: [idParam], description: 'The invoice becomes a financial document: the ledger row is written atomically with the status change, the seller and buyer are frozen on it, its PDF is rendered once and archived, the customer is emailed, and the invoice can never be edited again. Refused BEFORE anything is issued when its PDF cannot be rendered (422 — a last-resort guard; every valid invoice, up to 200 lines of 500 characters, renders) or when its email would exceed today\'s budgets: 20 invoice emails per customer and 1,000 per organization a day (429, Retry-After = time to UTC midnight).', responses: { ...admin.responses, 200: invoiceResponse, 422: errorResponse('Not a draft, or the PDF cannot be rendered'), 429: errorResponse('Today\'s invoice-email budget for this customer or organization is spent; see Retry-After') } }
   },
   '/invoices/{id}/payment-link': {
-    post: { tags: ['Payments'], summary: 'Create a Stripe Checkout session', ...admin, parameters: [idParam], description: 'Charges what is outstanding today: gross + accrued interest + reminder fee.', responses: { ...admin.responses, 201: json({ type: 'object', properties: { paymentUrl: { type: 'string' }, sessionId: { type: 'string' } } }), 422: errorResponse('Draft, paid, credited or a credit note') } }
+    post: { tags: ['Payments'], summary: 'Create a Stripe Checkout session', ...admin, parameters: [idParam], description: 'Charges what is outstanding today: gross + accrued interest + reminder fee. Replacing a link expires the old one; if Stripe reports the old one already paid, the new one is expired too and, for 30 minutes or until the payment webhook lands, every new request answers 422 "Betalningen registreras – försök igen om en stund."', responses: { ...admin.responses, 201: json({ type: 'object', properties: { paymentUrl: { type: 'string' }, sessionId: { type: 'string' } } }), 422: errorResponse('Draft, paid, credited, a credit note, changed meanwhile, or a payment being registered') } }
   },
   '/invoices/{id}/credit-note': {
     post: { tags: ['Invoices'], summary: 'Cancel a sent invoice with a credit note', ...admin, parameters: [idParam], description: 'Issues a mirror-image document in the same number series, moves the original to CREDITED and writes ledger rows so the original sums to zero. A PAID invoice is refused: that is a refund.', responses: { ...admin.responses, 201: json({ type: 'object', properties: { creditNote: { $ref: '#/components/schemas/Invoice' }, original: { $ref: '#/components/schemas/Invoice' } } }), 422: errorResponse('Not SENT or OVERDUE') } }
   },
   '/invoices/{id}/reminder': {
-    post: { tags: ['Invoices'], summary: 'Send a payment reminder', ...admin, parameters: [idParam], description: 'Charges the statutory 60 kr fee the first time only (lag 1981:739); later calls re-send without charging.', responses: { ...admin.responses, 200: json({ type: 'object', properties: { invoice: { $ref: '#/components/schemas/Invoice' }, feeCharged: { type: 'boolean' } } }), 422: errorResponse('Not SENT or OVERDUE') } }
+    post: { tags: ['Invoices'], summary: 'Send a payment reminder', ...admin, parameters: [idParam], description: 'Charges the statutory 60 kr fee the first time only (lag 1981:739); later reminders re-send without charging. At most one reminder per invoice per 24 hours, and each counts toward the organization\'s 200 customer emails a day.', responses: { ...admin.responses, 200: json({ type: 'object', properties: { invoice: { $ref: '#/components/schemas/Invoice' }, feeCharged: { type: 'boolean' } } }), 422: errorResponse('Not SENT or OVERDUE'), 429: errorResponse('Reminded within the last 24 hours, or the daily customer-email cap; see Retry-After') } }
   },
 
   '/dashboard': {
-    get: { tags: ['Reports'], summary: 'Admin overview', ...admin, description: 'Outstanding and overdue from the invoice table; invoiced and received per month from the ledger; top debtors.', responses: { ...admin.responses, 200: json({ type: 'object', properties: { dashboard: { type: 'object' } } }) } }
+    get: { tags: ['Reports'], summary: 'Admin overview', ...admin, description: "The caller's organization only. Outstanding and overdue from the invoice table; invoiced and received per month from the ledger; top debtors.", responses: { ...admin.responses, 200: json({ type: 'object', properties: { dashboard: { type: 'object' } } }) } }
   },
   '/reports/aging': {
-    get: { tags: ['Reports'], summary: 'Kundreskontra — who owes what, and how late', ...admin, parameters: queryParams(agingQuerySchema, ['asOf']), responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' } } }
+    get: { tags: ['Reports'], summary: 'Kundreskontra — who owes what, and how late', ...admin, description: "The caller's organization only.", parameters: queryParams(agingQuerySchema, ['asOf']), responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' } } }
   },
   '/reports/vat': {
-    get: { tags: ['Reports'], summary: 'Momsrapport — net and VAT per rate for a period', ...admin, parameters: queryParams(vatQuerySchema, ['from', 'to']), description: '`to` is exclusive. Credit notes reduce the period.', responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' }, 400: errorResponse('Inverted or over-long period') } }
+    get: { tags: ['Reports'], summary: 'Momsrapport — net and VAT per rate for a period', ...admin, parameters: queryParams(vatQuerySchema, ['from', 'to']), description: "The caller's organization only. `to` is exclusive. Credit notes reduce the period.", responses: { ...admin.responses, 200: { description: 'JSON, or text/csv when format=csv' }, 400: errorResponse('Inverted or over-long period') } }
   },
   '/reports/sie': {
-    get: { tags: ['Reports'], summary: 'SIE 4 export of the ledger for a year', ...admin, parameters: queryParams(sieQuerySchema), description: 'Balanced verifications on the BAS chart of accounts, encoded in PC8 (CP437). The export is audited.', responses: { ...admin.responses, 200: { description: 'application/octet-stream, attachment' } } }
+    get: { tags: ['Reports'], summary: 'SIE 4 export of the ledger for a year', ...admin, parameters: queryParams(sieQuerySchema), description: "The caller's organization's ledger, with its name and organisationsnummer in #FNAMN and #ORGNR. Balanced verifications on the BAS chart of accounts, encoded in PC8 (CP437). The export is audited.", responses: { ...admin.responses, 200: { description: 'application/octet-stream, attachment' } } }
   },
   '/audit-log': {
     get: { tags: ['Audit'], summary: 'Read the audit log', ...admin, parameters: [
@@ -323,7 +372,7 @@ export const paths: Record<string, Record<string, unknown>> = {
       { name: 'action', in: 'query', schema: { type: 'string' }, description: 'One of the closed set returned in `actions`' },
       { name: 'resourceId', in: 'query', schema: { type: 'string' } },
       { name: 'userId', in: 'query', schema: { type: 'string' } }
-    ], description: 'Newest first. There is no endpoint that writes or deletes an entry.', responses: { ...admin.responses, 200: json({ type: 'object', properties: { entries: { type: 'array', items: { type: 'object' } }, pagination: { $ref: '#/components/schemas/Pagination' }, actions: { type: 'array', items: { type: 'string' } } } }) } }
+    ], description: "Entries filed under the caller's organization, and only those — filters narrow within it. Events that belong to no organization (an invite, a failed login for an unknown address) are in no admin's view. Newest first. An entry may carry `details` — for ORGANIZATION_UPDATED, each changed field from → to. There is no endpoint that writes or deletes an entry.", responses: { ...admin.responses, 200: json({ type: 'object', properties: { entries: { type: 'array', items: { type: 'object' } }, pagination: { $ref: '#/components/schemas/Pagination' }, actions: { type: 'array', items: { type: 'string' } } } }) } }
   },
 
   '/webhooks/stripe': {
@@ -350,7 +399,7 @@ export function buildOpenApiDocument() {
     },
     servers: [{ url: '/' }],
     tags: [
-      { name: 'Health' }, { name: 'Auth' }, { name: 'Clients' }, { name: 'Invoices' },
+      { name: 'Health' }, { name: 'Auth' }, { name: 'Clients' }, { name: 'Organization' }, { name: 'Invoices' },
       { name: 'Payments' }, { name: 'Reports' }, { name: 'Audit' }, ...(env.DEMO_MODE ? [{ name: 'Demo' }] : [])
     ],
     paths,

@@ -13,7 +13,7 @@ import * as pdfService from '../services/pdf.service.tsx'
 import { formatOre, totalDueOre } from '../lib/money.ts'
 import { UnauthenticatedError } from '../lib/errors.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
-import type { AuthenticatedUser } from '../types/auth.ts'
+import { toActor, type AuthenticatedUser } from '../types/auth.ts'
 
 /**
  * Shapes an invoice for the API.
@@ -29,6 +29,11 @@ export function toPublicInvoice(invoice: InvoiceRecord) {
   return {
     id: invoice.id,
     invoiceNumber: invoice.invoiceNumber,
+    // Who issued it. A customer of two sellers sees both sellers' invoices
+    // in one list, and "2026-0001" alone no longer says whose it is.
+    // The name ON the invoice once issued — the one its PDF and emails show.
+    // After a rename, the portal must not disagree with the document.
+    seller: { id: invoice.organization.id, name: invoice.sellerName ?? invoice.organization.name },
     clientId: invoice.clientId,
     status: invoice.status,
     type: invoice.type,
@@ -107,7 +112,7 @@ export async function createInvoice(request: FastifyRequest, reply: FastifyReply
 
   const invoice = await invoiceService.createInvoice(
     input,
-    admin.id,
+    toActor(admin),
     requestContext(request)
   )
 
@@ -144,9 +149,12 @@ export async function getInvoice(request: FastifyRequest, reply: FastifyReply) {
  * and the user chooses whether to save it. The filename is still supplied so
  * that "save" produces faktura-2026-0007.pdf rather than "pdf".
  *
- * `no-store`: a sent invoice never changes, but a DRAFT does, and an
- * overdue one gains interest daily. Better one render per request than a
- * cached PDF showing yesterday's amount.
+ * An issued invoice or credit note is served from the archive — the exact
+ * bytes stored when it was issued; a DRAFT is rendered live (pdf.service's
+ * documentForDownload).
+ *
+ * `no-store`: a DRAFT changes, and the response is the caller's own
+ * document — no shared cache should keep a copy.
  */
 export async function getInvoicePdf(request: FastifyRequest, reply: FastifyReply) {
   const { id } = idParamSchema.parse(request.params)
@@ -155,7 +163,7 @@ export async function getInvoicePdf(request: FastifyRequest, reply: FastifyReply
   // The ownership check. Everything below happens on a record this caller
   // was allowed to load.
   const invoice = await invoiceService.getInvoiceForCaller(id, caller)
-  const pdf = await pdfService.renderInvoicePdf(invoice)
+  const pdf = await pdfService.documentForDownload(invoice)
 
   return reply
     .code(200)
@@ -169,7 +177,7 @@ export async function sendInvoice(request: FastifyRequest, reply: FastifyReply) 
   const { id } = idParamSchema.parse(request.params)
   const admin = requireCaller(request)
 
-  const invoice = await invoiceService.sendInvoice(id, admin.id, requestContext(request))
+  const invoice = await invoiceService.sendInvoice(id, toActor(admin), requestContext(request))
 
   return reply.code(200).send({ invoice: toPublicInvoice(invoice) })
 }
@@ -185,7 +193,7 @@ export async function createCreditNote(request: FastifyRequest, reply: FastifyRe
   const { id } = idParamSchema.parse(request.params)
   const admin = requireCaller(request)
 
-  const result = await invoiceService.issueCreditNote(id, admin.id, requestContext(request))
+  const result = await invoiceService.issueCreditNote(id, toActor(admin), requestContext(request))
 
   return reply.code(201).send({
     creditNote: toPublicInvoice(result.creditNote),
@@ -198,7 +206,7 @@ export async function sendReminder(request: FastifyRequest, reply: FastifyReply)
   const { id } = idParamSchema.parse(request.params)
   const admin = requireCaller(request)
 
-  const outcome = await invoiceService.sendReminder(id, admin.id, requestContext(request))
+  const outcome = await invoiceService.sendReminder(id, toActor(admin), requestContext(request))
 
   return reply.code(200).send({
     invoice: toPublicInvoice(outcome.invoice),
@@ -210,7 +218,7 @@ export async function deleteInvoice(request: FastifyRequest, reply: FastifyReply
   const { id } = idParamSchema.parse(request.params)
   const admin = requireCaller(request)
 
-  await invoiceService.deleteDraft(id, admin.id, requestContext(request))
+  await invoiceService.deleteDraft(id, toActor(admin), requestContext(request))
 
   return reply.code(204).send()
 }
@@ -228,7 +236,7 @@ export async function createPaymentLink(request: FastifyRequest, reply: FastifyR
   const { id } = idParamSchema.parse(request.params)
   const admin = requireCaller(request)
 
-  const link = await paymentService.createPaymentLink(id, admin.id, requestContext(request))
+  const link = await paymentService.createPaymentLink(id, toActor(admin), requestContext(request))
 
   return reply.code(201).send({ paymentUrl: link.url, sessionId: link.sessionId })
 }

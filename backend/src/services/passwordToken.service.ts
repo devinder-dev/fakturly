@@ -121,7 +121,9 @@ export async function redeemPasswordToken(
     throw new UnauthenticatedError('Länken är ogiltig eller har gått ut')
   }
 
-  await userRepository.updatePasswordHash(stored.userId, await hashPassword(newPassword))
+  // setChosenPassword, not updatePasswordHash: this is the owner choosing a
+  // password, which is what activates a provisioned login (passwordSetAt).
+  await userRepository.setChosenPassword(stored.userId, await hashPassword(newPassword))
 
   // Any sibling tokens die with it.
   await passwordTokenRepository.invalidateAllForUser(stored.userId)
@@ -134,6 +136,8 @@ export async function redeemPasswordToken(
       stored.type === 'INVITE' ? AuditAction.PASSWORD_SET : AuditAction.PASSWORD_RESET,
     resource: AuditResource.USER,
     userId: stored.userId,
+    // The staff member's organization; null for a customer login.
+    organizationId: await userRepository.findOrganizationIdOfUser(stored.userId),
     resourceId: stored.userId,
     ipAddress: context.ip,
     userAgent: context.userAgent

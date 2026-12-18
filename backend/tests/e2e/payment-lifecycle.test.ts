@@ -11,10 +11,13 @@ import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
   createTestUser,
+  createTestOrganization,
+  clientUserId,
   loginAs,
   authed,
   clearRateLimits,
   cleanupUsers,
+  cleanupOrganizations,
   uniqueSuffix,
   testPasswordHash,
   prisma
@@ -24,6 +27,7 @@ import { runOverdueCheck } from '../../src/services/overdue.service.ts'
 import { calculateLateInterest, VatRate, formatOre } from '../../src/lib/money.ts'
 
 let app: FastifyInstance
+let organizationId: string
 const suffix = uniqueSuffix()
 const ADMIN_EMAIL = `life-admin-${suffix}@fakturly.se`
 const CLIENT_EMAIL = `life-kund-${suffix}@kund.se`
@@ -40,7 +44,8 @@ const dayAfter = (days: number) => new Date(DUE.getTime() + days * 86_400_000)
 
 beforeAll(async () => {
   app = await buildTestApp()
-  userIds.push((await createTestUser(ADMIN_EMAIL, 'ADMIN')).id)
+  organizationId = (await createTestOrganization()).id
+  userIds.push((await createTestUser(organizationId, ADMIN_EMAIL, 'ADMIN')).id)
   adminToken = (await loginAs(app, ADMIN_EMAIL, '198.51.100.95')).accessToken
 
   const created = await asAdmin()('POST', '/clients', {
@@ -48,10 +53,10 @@ beforeAll(async () => {
     name: 'Livscykel AB'
   })
   clientId = created.json().client.id
-  userIds.push(created.json().client.userId)
+  userIds.push((await clientUserId(created.json().client.id)))
 
   await prisma.user.update({
-    where: { id: created.json().client.userId },
+    where: { id: (await clientUserId(created.json().client.id)) },
     data: { password: await testPasswordHash() }
   })
   clientToken = (await loginAs(app, CLIENT_EMAIL, '198.51.100.96')).accessToken
@@ -62,6 +67,7 @@ afterAll(async () => {
   await prisma.emailLog.deleteMany({ where: { userId: { in: userIds } } })
   await prisma.passwordToken.deleteMany({ where: { userId: { in: userIds } } })
   await cleanupUsers(userIds)
+  await cleanupOrganizations([organizationId])
   // NOTE: the invoice-number counter is deliberately NOT reset here.
   //
   // It is monotonic by design — rewinding it while invoices bearing those

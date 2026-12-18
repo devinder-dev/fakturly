@@ -15,23 +15,82 @@ datasource db {
 }
 
 // ─────────────────────────────────────────────────────────────
+// Organizations — the tenant. Every row of a company's data points here.
+// ─────────────────────────────────────────────────────────────
+
+/// The company that issues invoices. Replaces the single seller that used to
+/// live in env.COMPANY_*, so one deployment can serve many companies.
+///
+/// Required columns are what a Swedish invoice must state about the seller
+/// (name, address, organisationsnummer) plus the address replies go to.
+/// vatNumber is optional because not every business is VAT-registered;
+/// bankgiro because a business may take card payments only.
+model Organization {
+  id   String @id @default(cuid())
+  name String
+
+  /// Stored normalised as NNNNNN-NNNN (see organization.validator.ts), so the
+  /// unique index cannot be dodged by writing the same number without a dash.
+  /// A CHECK constraint (migration tenant_scoped_data) enforces that format in
+  /// the database too, below anything a raw-SQL script could do.
+  orgNumber String  @unique
+  vatNumber String?
+  address   String
+  email     String
+  bankgiro  String?
+
+  /// Godkänd för F-skatt — the invoice must say so when it is true.
+  fSkatt           Boolean @default(true)
+  /// Default payment terms for new invoices. 30 is the Swedish norm.
+  paymentTermsDays Int     @default(30)
+
+  users          User[]
+  clients        Client[]
+  invoices       Invoice[]
+  transactions   Transaction[]
+  auditLogs      AuditLog[]
+  invoiceNumbers InvoiceNumberSeries[]
+  issuedDocuments IssuedDocument[]
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────
 // Användare & roller
 // ─────────────────────────────────────────────────────────────
 
 model User {
   id             String          @id @default(cuid())
-  email          String          @unique
+  email          String          @unique // the login identity, unique across all organizations (ADR 56)
   password       String // Argon2id-hash — aldrig lösenord i klartext
   role           Role            @default(CLIENT)
   failedLogins   Int             @default(0) // räknar misslyckade inloggningar
   lockedUntil    DateTime? // konto låst till denna tidpunkt
-  client         Client?
+
+  /// When this login's owner last chose a password. NULL = never activated:
+  /// the account exists only because a seller provisioned it, with a random
+  /// password nobody knows. Recorded, not inferred from token rows — the demo
+  /// seed sets passwords without any token, and token rows may be pruned.
+  passwordSetAt  DateTime?
+
+  // Staff belong to exactly one organization; a customer's login belongs to
+  // NONE — it reaches its sellers through its Client rows, one per seller.
+  // A CHECK constraint enforces it: ("role" = 'ADMIN') = ("organizationId" IS
+  // NOT NULL). Restrict (the default) on delete: an organization that still
+  // has staff cannot be deleted. Losing a tenant must be a deliberate act.
+  organizationId String?
+  organization   Organization?   @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  /// One customer record per seller this login buys from.
+  clients        Client[]
   auditLogs      AuditLog[]
   refreshTokens  RefreshToken[]
   passwordTokens PasswordToken[]
   emailLogs      EmailLog[]
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
+
+  @@index([organizationId])
 }
 
 enum Role {
@@ -43,16 +102,41 @@ enum Role {
 // Kunder
 // ─────────────────────────────────────────────────────────────
 
+/// One seller's record of one customer. The same person buying from two
+/// sellers has two Client rows — one in each organization — and one login.
 model Client {
   id        String    @id @default(cuid())
   name      String
   email     String
   phone     String?
   address   String?
-  userId    String    @unique
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onUpdate: Restrict)
+
+  /// The login this customer uses for the portal. Shared by every seller the
+  /// person buys from, so it is NOT unique here — only per organization.
+  userId    String
   user      User      @relation(fields: [userId], references: [id])
   invoices  Invoice[]
   createdAt DateTime  @default(now())
+
+  /// The first time the login signed in AFTER this record was created: "has
+  /// this person logged in since this seller added them" — the clients page's
+  /// "inbjudan ej accepterad" (ADR 56, phase 5). Per record, never read from
+  /// the login: User.passwordSetAt would tell seller B at once that an
+  /// address it just added is another seller's active customer.
+  firstSignInAt DateTime?
+
+  // A seller has each customer once — by email and by login. Another seller
+  // having the same customer is no conflict at all.
+  @@unique([organizationId, email])
+  @@unique([organizationId, userId])
+  // The target of Invoice's composite foreign key: (id, organizationId) must
+  // be unique before another table can reference the pair.
+  @@unique([id, organizationId])
+  @@index([organizationId, createdAt]) // an admin's client list, newest first
+  @@index([userId]) // the portal: "every seller this login buys from"
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -63,10 +147,20 @@ model Invoice {
   id            String @id @default(cuid())
   // Unbroken series required by bokföringslagen. Format: "2026-0001".
   // Generated from InvoiceNumberSeries, never supplied by the caller.
-  invoiceNumber String @unique
+  // Unique per organization, not globally: each company has its own series
+  // (bokföringslagen), so Demo AB and Bergström both issue 2026-0001.
+  invoiceNumber String
 
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onUpdate: Restrict)
+
+  // COMPOSITE foreign key: the client must exist IN THIS ORGANIZATION. A
+  // plain clientId -> Client(id) key would accept company B's invoice
+  // pointing at company A's client; this one makes that row impossible in
+  // SQL, whatever the code above it gets wrong. Restrict on update: the
+  // pair a row points at may never be rewritten underneath it.
   clientId String
-  client   Client @relation(fields: [clientId], references: [id])
+  client   Client @relation(fields: [clientId, organizationId], references: [id, organizationId], onUpdate: Restrict)
 
   currency String        @default("SEK")
   status   InvoiceStatus @default(DRAFT)
@@ -78,7 +172,7 @@ model Invoice {
   type InvoiceType @default(INVOICE)
 
   creditsInvoiceId String?
-  creditsInvoice   Invoice?  @relation("CreditNote", fields: [creditsInvoiceId], references: [id])
+  creditsInvoice   Invoice?  @relation("CreditNote", fields: [creditsInvoiceId, organizationId], references: [id, organizationId], onUpdate: Restrict)
   creditNotes      Invoice[] @relation("CreditNote")
 
   // Three totals, all in öre, all derived from the line items.
@@ -103,16 +197,52 @@ model Invoice {
   sentAt    DateTime? // set once; after this the invoice is frozen
   paidAt    DateTime?
 
+  // The SELLER as it was when the invoice was issued (ADR 56, phase 4).
+  // Copied from the Organization by markSent / createCreditNote, never
+  // changed after. An issued invoice is a legal document: if the company
+  // later moves or renames itself, the invoice it sent last year must still
+  // print last year's address. NULL exactly while the invoice is a DRAFT — a
+  // CHECK in the migration makes an issued invoice without one impossible.
+  // A draft prints the organization's current details instead.
+  sellerName      String?
+  sellerOrgNumber String?
+  sellerVatNumber String? // NULL also when the seller is not VAT-registered
+  sellerAddress   String?
+  sellerEmail     String?
+  sellerBankgiro  String? // NULL also when the seller has no bankgiro
+  sellerFSkatt    Boolean?
+
+  // The BUYER as it was when the invoice was issued (ADR 56, round 7) —
+  // the same pattern as the seller, for the same reason: a customer that
+  // moves or renames itself must not rewrite the invoices it was sent.
+  // Copied from the Client by markSent / createCreditNote; NULL exactly
+  // while a DRAFT (a CHECK in the migration). Name, address and email are
+  // what the PDF prints; a Client has no organisationsnummer or VAT number
+  // yet — when one is added (EU/Peppol, wave 4), it joins the snapshot.
+  buyerName    String?
+  buyerAddress String? // NULL also when the customer has no address on file
+  buyerEmail   String?
+
   stripePaymentId String?
   idempotencyKey  String?       @unique // prevents double payment processing
+  // The exact PDF as issued (round 7). One per issued invoice or credit
+  // note; none for a draft.
+  issuedDocument  IssuedDocument?
   items           InvoiceItem[]
   transactions    Transaction[]
   emailLogs       EmailLog[]
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
+  @@unique([organizationId, invoiceNumber])
+  // Target of Transaction's composite foreign key.
+  @@unique([id, organizationId])
+  @@index([organizationId, createdAt]) // an admin's invoice list, newest first
   @@index([clientId, status]) // "this client's unpaid invoices"
-  @@index([status, dueDate]) // the nightly overdue job
+  @@index([status, dueDate]) // the nightly overdue job — across organizations
+  // Under the composite credit-note key: deleting a draft checks that no
+  // credit note points at it, and without this the check scans the table.
+  @@index([creditsInvoiceId, organizationId])
 }
 
 // Per-year invoice numbering.
@@ -125,9 +255,16 @@ model Invoice {
 // Gaps are possible if the surrounding transaction rolls back — the same
 // property a sequence has. That is acceptable and explainable; what the law
 // requires is that numbers are not reused or silently removed.
+//
+// One series per organization and year: the law wants an unbroken series per
+// BUSINESS, so two companies on one deployment must not share a counter.
 model InvoiceNumberSeries {
-  year       Int @id
-  lastNumber Int @default(0)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onUpdate: Restrict)
+  year           Int
+  lastNumber     Int          @default(0)
+
+  @@id([organizationId, year])
 }
 
 enum InvoiceStatus {
@@ -184,14 +321,25 @@ model InvoiceItem {
 
 model Transaction {
   id          String          @id @default(cuid())
+
+  // Denormalised from the invoice. Safe here precisely because a transaction
+  // is never updated: the copy cannot drift from its invoice. It lets every
+  // ledger report filter by organization without joining Invoice.
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onUpdate: Restrict)
+
+  // Composite, like Invoice -> Client: a ledger row cannot point at another
+  // organization's invoice.
   invoiceId   String
-  invoice     Invoice         @relation(fields: [invoiceId], references: [id])
+  invoice     Invoice         @relation(fields: [invoiceId, organizationId], references: [id, organizationId], onUpdate: Restrict)
   type        TransactionType
   amountOre   Int // belopp i öre
   currency    String          @default("SEK")
   description String
   createdAt   DateTime        @default(now())
   // Inget updatedAt — transaktioner är oföränderliga
+
+  @@index([organizationId, createdAt]) // ledger reports per organization
 }
 
 enum TransactionType {
@@ -253,6 +401,13 @@ enum EmailType {
   PAYMENT_CONFIRMED
   INVITE
   PASSWORD_RESET
+  /// A seller added an EXISTING login as its customer. Not an invite: the
+  /// person already has a password, so there is nothing to set.
+  CUSTOMER_ADDED
+  /// The company's name, email or bankgiro changed. Sent to the PREVIOUS
+  /// address and every admin, so a hijacked session cannot redirect
+  /// payments unnoticed.
+  ORGANIZATION_CHANGED
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -347,6 +502,16 @@ model AuditLog {
   userId String?
   user   User?   @relation(fields: [userId], references: [id])
 
+  // Which organization the event belongs to. Nullable for the same reason as
+  // userId: a failed login for an unknown email, or a customer's own login,
+  // belongs to no single organization.
+  // Restrict, not the optional-relation defaults (SET NULL on delete, CASCADE
+  // on update): nothing done to an organization may ever rewrite an audit
+  // row (append-only, ADR 2). Every organization key is ON UPDATE RESTRICT
+  // for the same reason — an organization's id never changes.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
   // Vilken e-post som FÖRSÖKTES, när ingen användare matchade.
   email String?
 
@@ -355,6 +520,10 @@ model AuditLog {
   resourceId String? // vilken specifik rad som påverkades
   ipAddress  String? // varifrån requesten kom
   userAgent  String? // vilken webbläsare/klient
+  /// What changed, for the events where "something changed" is not enough
+  /// evidence: ORGANIZATION_UPDATED records each changed field, from → to.
+  /// Company data only — never a password, a token or a personnummer.
+  details    Json?
   createdAt  DateTime @default(now())
 
   // Index = uppslagstabeller som gör sökningar snabba.
@@ -363,6 +532,10 @@ model AuditLog {
   @@index([userId, createdAt]) // "visa allt användare X gjort"
   @@index([action, createdAt]) // "visa alla misslyckade inloggningar senaste timmen"
   @@index([email, createdAt]) // "attackeras den här e-posten?"
+  @@index([organizationId, createdAt]) // an admin's audit view (phase 3)
+  // "has this record had this event?" — the archive's witness is looked up
+  // on every download of an issued document (ADR 56, round 8)
+  @@index([resourceId, action])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -403,4 +576,41 @@ model RefreshToken {
   @@index([userId])
   @@index([familyId])
   @@index([expiresAt]) // för städjobbet som rensar utgångna tokens
+}
+
+/// The exact PDF of an issued invoice or credit note, stored once, when it
+/// was issued (ADR 56, round 7: "an issued invoice never changes").
+///
+/// APPEND-ONLY. The code has no update and no delete for it (a test greps
+/// src/ to keep it so; only the demo's nightly wipe empties it), and a
+/// trigger refuses any UPDATE. Every download of an issued document serves
+/// these bytes — the same file the customer got, byte for byte, whatever
+/// has changed in the code, the template, the fonts or the data since.
+/// sha256 is of the bytes, checked on every read: a row altered under us
+/// is a 500 and an alert, never a quietly different document.
+///
+/// Tenant table: organizationId NOT NULL, composite key to its invoice in
+/// the SAME organization, index leading with organizationId, RLS on.
+model IssuedDocument {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onUpdate: Restrict)
+
+  // Restrict both ways: an invoice with an archived document cannot be
+  // deleted (only drafts are, and they have none), and the pair it points
+  // at can never be rewritten underneath it.
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+
+  /// Hex SHA-256 of pdf.
+  sha256    String
+  pdf       Bytes
+  createdAt DateTime @default(now())
+
+  // One document per invoice. The pair, because Prisma's one-to-one wants
+  // a unique key on exactly the relation's fields; an invoice id is
+  // globally unique and the composite key fixes its organization, so this
+  // is the same rule as "invoiceId is unique".
+  @@unique([invoiceId, organizationId])
+  @@index([organizationId, createdAt])
 }

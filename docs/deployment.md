@@ -12,6 +12,20 @@ The demo deployment runs with `DEMO_MODE=true`, which publishes the demo
 logins at `GET /demo` and rebuilds the dataset every night at 03:00. A real
 deployment leaves it off — the route then does not exist at all.
 
+The rebuild deletes every organization's data. It first checks that every
+organization is one the demo seeds (by organisationsnummer: Fakturly Demo AB
+`559123-4561`, Bergström Konsult AB `559214-8067`), and if one is not, it
+refuses and deletes nothing — in every environment, `bun run seed:demo`
+included. The log says `[demo-reset] job failed … Refusing to wipe: 1
+organization(s) exist that the demo did not seed`. That is a backstop, not
+permission: a real company never belongs on a `DEMO_MODE` deployment.
+
+On a development database full of test companies,
+`ALLOW_WIPE_UNKNOWN_ORGS=1 bun run seed:demo` wipes them anyway. Never set
+it on a server: with `NODE_ENV=production` the API refuses to start with it,
+and `org:create` refuses the demo's two numbers, so a company an operator
+creates is never taken for the demo.
+
 ---
 
 ## 1. Database — Supabase
@@ -85,7 +99,8 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
    bun run seed:demo
    ```
 
-   From then on the nightly job keeps it fresh.
+   It creates both demo companies and prints the three logins. From then on
+   the nightly job keeps it fresh.
 
 5. Check: `https://<api>.onrender.com/health/ready` should answer
    `{"status":"ready","database":"up","redis":"up"}`.
@@ -111,6 +126,271 @@ committed at `backend/certs/supabase-prod-ca-2021.crt`, SHA-256
 > touches nothing but the process, so Render stays awake and Neon still sleeps.
 > The keep-awake workflow is the one exception: it calls `/health/ready` once
 > a *day*, because there a database query is the whole point.
+
+### Deploying multi-tenancy (ADR 56)
+
+The release carries twelve migrations, applied on boot in order:
+`20261004091156_organizations`, `20261004135825_tenant_scoped_data`,
+`20261015092148_password_set_at`,
+`20261208140000_credit_note_same_organization`,
+`20261209090000_invoice_seller_snapshot`,
+`20261209120000_seller_safeguards`,
+`20261210090000_issued_invoice_never_draft_again`,
+`20261210100000_issued_documents`,
+`20261210110000_issued_documents_guarded`,
+`20261211090000_invoice_items_frozen`,
+`20261211100000_audit_resource_index` and
+`20261211110000_client_first_sign_in`. **The previous release cannot
+write to the result.** The container runs
+`prisma migrate deploy` before the new code serves, and Render keeps the old
+instance running until the new one is healthy. Old code meets the new schema
+during a rolling deploy, after a failed boot (the new code fails after
+migrating, so the old instance keeps serving), and at the nightly demo reset.
+
+**Before deploying, take a backup.** It is the rollback. On Supabase, check
+that a recent backup exists under Database → Backups, or take one yourself:
+
+```bash
+pg_dump "$DATABASE_URL" --format=custom --file=before-multi-tenancy.dump
+```
+
+What the old release breaks while it still serves:
+
+| Old code path | What happens |
+|---|---|
+| `POST /clients` | 500: the new customer record has no organization |
+| `POST /invoices`, credit notes | 500: the number series is keyed by organization, so the old `ON CONFLICT ("year")` matches no constraint |
+| Sending, reminders, the overdue job | 500: ledger rows need an organization |
+| Stripe webhook | 500. Stripe retries for days, so the payment is applied once the new release is up |
+| Nightly demo reset | Wipes everything, then fails to create the admin: the demo is **empty**. Run `bun run seed:demo` once the new release is up |
+
+**Rolling back** means restoring the backup and deploying the previous
+release. Anything written after the backup is lost. Once the second
+migration has run, SQL alone is not enough (whether or not the third one
+did): customer logins have left their
+organization, the number series changed its key, and four tables gained
+required columns.
+
+**If only the first migration applied.** Each migration runs in its own
+transaction, so if `tenant_scoped_data` fails, it leaves nothing behind and
+`organizations` stays applied (`bunx prisma migrate status` shows which). Two
+things then need doing, both rehearsed on a scratch database:
+
+1. **Clear the failed record first.** Prisma remembers the failure and
+   refuses *every* later `migrate deploy` with `P3009`, including the old
+   release's, which runs it on boot. A restarted old instance would not
+   come up at all:
+
+   ```bash
+   bunx prisma migrate resolve --rolled-back 20261004135825_tenant_scoped_data
+   ```
+
+2. **Make the one incompatible column nullable** (`User.organizationId`):
+
+   ```sql
+   ALTER TABLE "User" ALTER COLUMN "organizationId" DROP NOT NULL;
+   ```
+
+The old release then boots normally: its `migrate deploy` reports "No pending
+migrations" and does not object to the newer one.
+Before deploying the new release again, restore the constraint by hand. The
+migration is recorded as applied, so `migrate deploy` will not redo it:
+
+```sql
+SELECT id, name FROM "Organization";   -- normally exactly one at this stage
+UPDATE "User" SET "organizationId" = '<that id>' WHERE "organizationId" IS NULL;
+ALTER TABLE "User" ALTER COLUMN "organizationId" SET NOT NULL;
+```
+
+This applies to the demo too: a reseed restores data, not constraints, and a
+reseed run from the *old* release creates users without an organization again.
+
+**`20261208140000_credit_note_same_organization`** replaces the credit
+note's link to the invoice it cancels with a composite key that includes
+the organization.
+
+- **It briefly blocks writes to `Invoice`.** `ADD CONSTRAINT … FOREIGN KEY`
+  checks every existing row while it holds a lock that stops inserts,
+  updates and deletes on the table (reads carry on). At demo size that is
+  milliseconds. On a large table it would be split in two: `ADD CONSTRAINT …
+  NOT VALID`, then `VALIDATE CONSTRAINT` as a later step, which holds a lock
+  that lets writes through.
+- **Rolling back this one alone** is plain SQL, shipped as a *new* migration.
+  Never edit the applied file: Prisma records its checksum and refuses a
+  changed one. The new migration recreates the plain key exactly as it was:
+
+  ```sql
+  ALTER TABLE "Invoice" DROP CONSTRAINT "Invoice_creditsInvoiceId_organizationId_fkey";
+  ALTER TABLE "Invoice" ADD CONSTRAINT "Invoice_creditsInvoiceId_fkey"
+    FOREIGN KEY ("creditsInvoiceId") REFERENCES "Invoice"("id")
+    ON DELETE SET NULL ON UPDATE CASCADE;
+  ```
+
+  In the same change, put the relation in `schema.prisma` back to
+  `fields: [creditsInvoiceId], references: [id]`, or the next `prisma migrate
+  dev` would recreate the composite key. No data changes either way: every
+  existing credit note already points inside its own organization, which is
+  why the constraint could be added at all.
+
+**`20261209090000_invoice_seller_snapshot`** freezes the seller on every
+issued invoice (the PDF used to print `COMPANY_*`, the same and always
+current for every invoice).
+
+- **Check the organization row first if the deployment ever set
+  `COMPANY_*`.** The migration copies each issued invoice's seller from its
+  organization, and before multi-tenancy every invoice belonged to the one
+  placeholder organization, created from `env.ts`'s defaults. That is what
+  the PDFs printed unless `COMPANY_*` was set on the host. If it was, update
+  the placeholder row (`name`, `orgNumber`, `address`, `email`, `vatNumber`,
+  `bankgiro`) to those values **before** deploying, or the backfilled
+  invoices will name the placeholder company. The `orgNumber` above all:
+  the placeholder carries `559123-4561`, the demo company's number, so the
+  demo wipe's guard would take the real company for the demo. `render.yaml` sets none of them; check the
+  service's environment in the Render dashboard all the same.
+- **After deploying, remove `COMPANY_*` from the host.** The code no longer
+  reads them; each organization edits its own details with
+  `PATCH /organization` — all but its name, which the operator changes on
+  request with `bun run org:rename --org-number … --name …`.
+- **It adds a CHECK** that an issued invoice has a seller. The backfill
+  runs first, so it validates at once; at demo size, milliseconds.
+- **A code-only rollback needs a migration first.** A release from before
+  this migration does not write `seller*` when it issues: its `markSent`
+  and `createCreditNote` would hit the CHECK, and sending invoices and
+  issuing credit notes would fail with a 500. So rolling the CODE back
+  means shipping a new migration that drops
+  `Invoice_seller_snapshot_when_issued` (and any later CHECK of the same
+  kind) before the old code serves. Everything else stays: the `seller*`
+  columns, the index, the triggers and tables of later migrations are
+  invisible to the old code. Dropping the columns would throw away the
+  frozen sellers, which a later backfill would recreate from the *current*
+  organization — wrongly, for any organization renamed in between.
+- **Rolling forward again** after such a rollback: invoices the old code
+  issued have no seller. A new migration backfills them (they were issued
+  under their organization's details as they are now, unless it changed
+  meanwhile) and then re-adds the CHECK — in that order, or the CHECK
+  fails on them.
+
+**`20261209120000_seller_safeguards`** adds `AuditLog.details` (nullable
+JSON), the email type `ORGANIZATION_CHANGED`, and a trigger
+(`invoice_seller_frozen`) that refuses any change to the seller of an
+issued invoice. No data changes, no long lock (the column is nullable with
+no default). The function is created with `SET search_path = ''` and
+`EXECUTE` revoked from `PUBLIC`, so Supabase's linter has nothing to flag.
+The column and the enum value are harmless to an older release, which never
+reads them; Postgres cannot remove an enum value anyway. The trigger is
+replaced by the next migration.
+
+**`20261210090000_issued_invoice_never_draft_again`** replaces that
+trigger with `invoice_issued_frozen`, which also refuses an issued invoice
+going back to `DRAFT` (the way around the seller freeze). No data changes;
+`DROP`/`CREATE TRIGGER` takes a brief lock on `Invoice`, milliseconds at any
+size. Harmless to older code, which never moves an invoice back to `DRAFT`
+or rewrites its seller — a code-only rollback leaves it in place. Removing
+it would be `DROP TRIGGER "invoice_issued_frozen" ON "Invoice"; DROP FUNCTION
+"invoice_issued_frozen"();` in a new migration.
+
+**`20261210100000_issued_documents`** freezes the buyer on every issued
+invoice and adds the archive of issued PDFs (ADR 56, round 7).
+
+- **The buyer backfill** copies name, address and email from each issued
+  invoice's customer as it is at deploy time — the best record there is of
+  whom the invoice went to. Then a CHECK
+  (`Invoice_buyer_snapshot_when_issued`) requires a buyer once issued; the
+  backfill runs first, so it validates at once (milliseconds at demo size).
+  The freeze trigger is replaced in place to cover the three columns.
+- **`IssuedDocument`** is a new, empty table: RLS on, a composite foreign
+  key to `Invoice`, an UPDATE-refusing trigger. Nothing is rendered during
+  the migration; invoices issued before it are archived on their first
+  download.
+- **Storage:** about 4.5 kB per issued document, in the database. On
+  Supabase's free tier (500 MB, shared with everything else) that is room
+  for tens of thousands.
+- **A code-only rollback** needs a new migration first that drops
+  `Invoice_buyer_snapshot_when_issued` — the same reason as the seller's
+  CHECK above: older code issues invoices without writing `buyer*`, and
+  the CHECK would turn every send into a 500. Drop the seller CHECK in the
+  same migration if rolling back past `20261209090000`. Everything else
+  stays: the `buyer*` columns, the trigger (it only refuses changes to
+  ISSUED rows, which older code never makes) and `IssuedDocument`, which
+  older code never reads. Older code renders every download live again,
+  including the status stamps; documents stored meanwhile stay in the
+  table.
+- **…except on the demo.** The older release's nightly reset deletes every
+  invoice, and an invoice with a stored document cannot be deleted (the
+  archive's foreign key). The demo's archive holds only demo data, so the
+  rollback migration for a DEMO_MODE deployment also empties it, with the
+  wipe declared (a plain DELETE is refused):
+
+  ```sql
+  SET LOCAL fakturly.archive_wipe = 'on';
+  DELETE FROM "IssuedDocument";
+  ```
+
+  Never on a deployment with real customers: there the archive is the
+  record of what was sent.
+- **Rolling forward after such a rollback:** invoices issued by the older
+  code have no buyer and no stored document. A new migration backfills
+  their buyer from their customer and re-adds the CHECK, in that order;
+  their documents are archived on first download, as for any invoice from
+  before the archive.
+
+**`20261210110000_issued_documents_guarded`** (round-7 security audit)
+adds three triggers and widens one; no data changes, no long locks.
+
+- `IssuedDocument` refuses DELETE and TRUNCATE unless the transaction has
+  run `SET LOCAL fakturly.archive_wipe = 'on'`, and refuses a document
+  for a draft. **Anyone emptying the table by hand** — a demo repair, a
+  restore — sets that flag in the same transaction, or is refused. The
+  app's own nightly demo reset does.
+- `invoice_issued_frozen` now also refuses changes to an issued invoice's
+  organization, customer, number, kind, currency, totals, dates and the
+  invoice it credits. Older code never changes those after issue, so a
+  code-only rollback leaves both in place.
+- Removing them, should it ever be needed, is `DROP TRIGGER` for
+  `issued_document_no_delete`, `issued_document_no_truncate` and
+  `issued_document_of_issued_invoice` (then `DROP FUNCTION
+  "issued_document_no_removal"()` and
+  `"issued_document_of_issued_invoice"()`), in a new migration.
+
+**`20261211090000_invoice_items_frozen`** (round 8) adds a trigger on
+`InvoiceItem`; no data changes, no long locks.
+
+- UPDATE and DELETE of a line whose invoice is not a DRAFT are refused, and
+  TRUNCATE always, unless the transaction has run
+  `SET LOCAL fakturly.archive_wipe = 'on'` — the same flag as the archive.
+  INSERT is allowed (a credit note is issued together with its lines).
+- **A code-only rollback** leaves it in place on a deployment with real
+  customers: older code never changes the lines of an issued invoice.
+- **…except on the demo.** The older release's nightly reset deletes every
+  line without declaring a wipe, and would be refused. The rollback
+  migration for a DEMO_MODE deployment drops the trigger (together with
+  emptying the archive, above):
+
+  ```sql
+  DROP TRIGGER "invoice_item_frozen" ON "InvoiceItem";
+  DROP TRIGGER "invoice_item_no_truncate" ON "InvoiceItem";
+  DROP FUNCTION "invoice_item_frozen"();
+  ```
+
+**`20261211100000_audit_resource_index`** (round 8) adds the index
+`AuditLog_resourceId_action_idx`, used to find an archived document's
+`DOCUMENT_ARCHIVED` row on download. A plain `CREATE INDEX` blocks writes to
+`AuditLog` while it builds — milliseconds at demo size. On a large log,
+build it by hand BEFORE deploying, with `CREATE INDEX CONCURRENTLY` under the
+same name, then mark the migration applied
+(`prisma migrate resolve --applied 20261211100000_audit_resource_index`) —
+otherwise its own `CREATE INDEX` finds the index there and fails the boot.
+Harmless to older code; a rollback leaves it.
+
+**`20261211110000_client_first_sign_in`** (phase 5) adds the nullable
+`Client.firstSignInAt` and backfills it from the audit log: the first
+`LOGIN_SUCCESS` of each record's login at or after the record was created.
+One `UPDATE` over every customer record, with a subquery on the
+`AuditLog(userId, createdAt)` index — milliseconds at demo size. Older code
+neither reads nor writes the column; a code-only rollback leaves it, and
+customers who sign in meanwhile are simply not marked until the release
+returns (their records then show "inbjudan ej accepterad" until the next
+sign-in).
 
 ## 3. Frontend — Vercel
 
@@ -169,7 +449,6 @@ file is the reference. The ones that matter for a deploy:
 | `DEMO_MODE` | no | `true` for the showcase, absent otherwise |
 | `CLIENT_IP_HEADER` | yes, on Render | `cf-connecting-ip`. Render's `X-Forwarded-For` begins with whatever the client sent; only Cloudflare's own header is trustworthy. Check `/health/whoami` on any other host |
 | `CROSS_SITE_COOKIES` | yes, when frontend and API are on different domains | Makes the refresh cookie `SameSite=None; Secure`. Without it every page reload logs the user out (ADR 47) |
-| `COMPANY_*` | no | seller details on the PDF; defaults are the fictional demo company |
 
 ## Running the image locally
 

@@ -39,7 +39,7 @@ describe('csv', () => {
 describe('sie', () => {
   const base = {
     companyName: 'Fakturly Demo AB',
-    orgNumber: '559123-4567',
+    orgNumber: '559123-4561',
     year: 2026,
     generatedAt: new Date('2026-09-04T10:00:00Z'),
     accounts: [{ number: '1510', name: 'Kundfordringar' }]
@@ -98,6 +98,26 @@ describe('sie', () => {
       verifications: [{ date: new Date(), text: 'Kund "AB"', transactions: [{ account: '1510', amountOre: 1 }, { account: '3001', amountOre: -1 }] }]
     })
     expect(text).toContain('"Kund \\"AB\\""')
+  })
+
+  test('🔒 a line break in a text cannot start a record of its own', () => {
+    // A company name built to smuggle a balanced, made-up verification into
+    // the books. Escaping the quote is not enough: SIE accepts unquoted
+    // fields, and an importer skips an unknown tag like #XX.
+    const forged = 'Acme AB\r\n#VER A 999 20261231 X\r\n{\r\n#TRANS 1510 {} 1000000.00\r\n#TRANS 3001 {} -1000000.00\r\n}\r\n#XX '
+    const text = buildSie({
+      ...base,
+      companyName: forged,
+      verifications: [{ date: new Date('2026-09-04'), text: 'Rad 1\nRad 2\u0000', transactions: [{ account: '1510', amountOre: 1 }, { account: '3001', amountOre: -1 }] }]
+    })
+    const lines = text.split(/\r\n|\n|\r/).map((line) => line.trim())
+
+    // One verification — the real one — and #FNAMN is still a single line.
+    expect(lines.filter((line) => line.startsWith('#VER'))).toHaveLength(1)
+    expect(lines.filter((line) => line.startsWith('#TRANS'))).toHaveLength(2)
+    expect(lines.some((line) => line.startsWith('#XX'))).toBe(false)
+    expect(lines.find((line) => line.startsWith('#FNAMN'))).toStartWith('#FNAMN "Acme AB  #VER A 999')
+    expect(text).toContain('"Rad 1 Rad 2 "')
   })
 
   test('encodes Swedish letters as CP437 bytes', () => {

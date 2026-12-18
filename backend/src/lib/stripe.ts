@@ -53,6 +53,9 @@ export type CheckoutSession = {
 
 export type CreateCheckoutParams = {
   invoiceId: string
+  /** The seller. Echoed back in the webhook so the payment can be checked
+   *  against the invoice's organization before anything is written. */
+  organizationId: string
   invoiceNumber: string
   /** Total in öre, VAT included — what the client actually pays. */
   amountOre: number
@@ -99,6 +102,7 @@ export async function createCheckoutSession(
     // Read back by the webhook. This is the link between their world and ours.
     metadata: {
       invoiceId: params.invoiceId,
+      organizationId: params.organizationId,
       invoiceNumber: params.invoiceNumber
     },
     success_url: params.successUrl,
@@ -113,22 +117,59 @@ export async function createCheckoutSession(
 }
 
 /**
+ * What became of a checkout session we tried to expire.
+ *
+ * - `expired` — nobody can pay through it now: we expired it, it had expired
+ *   already, or it is a stub session (nothing real to pay).
+ * - `paid` — nobody can pay through it now, because somebody just did. The
+ *   money is on its way; its webhook may not have arrived yet.
+ * - `failed` — it may STILL be payable: Stripe could not be reached, or
+ *   refused and still reports the session open. A person has to look.
+ */
+export type ExpireOutcome = 'expired' | 'paid' | 'failed'
+
+/**
  * Expires a checkout session so its link stops accepting payment.
  *
- * Called before a new link is created for the same invoice. Never throws:
- * an already-expired or already-completed session makes Stripe answer with
- * an error, and neither is a reason to refuse the new link.
+ * Never throws — the caller decides what a failure means — but never hides
+ * one either: until round 6 a failure was a console warning and nothing else,
+ * so a link that should have died could stay payable for 24 hours unseen.
  */
-export async function expireCheckoutSession(sessionId: string): Promise<void> {
-  if (!stripeClient || !sessionId.startsWith('cs_') || sessionId.startsWith('cs_stub_')) return
+export async function expireCheckoutSession(sessionId: string): Promise<ExpireOutcome> {
+  if (!stripeClient || !sessionId.startsWith('cs_') || sessionId.startsWith('cs_stub_')) return 'expired'
   try {
     await stripeClient.checkout.sessions.expire(sessionId)
+    return 'expired'
   } catch (error) {
-    console.warn('[stripe] could not expire previous session', {
-      sessionId,
-      error: error instanceof Error ? error.message : String(error)
-    })
+    // Stripe expires only an OPEN session, so a refusal may just mean it is
+    // finished already. Ask what state it is in before calling it a failure.
+    let status: string | null = null
+    try {
+      status = (await stripeClient.checkout.sessions.retrieve(sessionId)).status
+    } catch {
+      // Unknown stays null — and unknown is not unpayable.
+    }
+    const outcome = outcomeOfRefusedExpiry(status)
+    if (outcome === 'failed') {
+      console.error('[stripe] could not expire checkout session', {
+        sessionId,
+        status,
+        error: error instanceof Error ? error.message : String(error)
+      })
+    }
+    return outcome
   }
+}
+
+/**
+ * Stripe refused to expire a session; its status says why. Only a session
+ * that is finished — expired or completed — is safe to call unpayable. Open,
+ * or a status we could not read, is a link that may still take money.
+ */
+export function outcomeOfRefusedExpiry(status: string | null): ExpireOutcome {
+  if (status === 'expired') return 'expired'
+  if (status === 'complete') return 'paid'
+  return 'failed'
 }
 
 // ─────────────────────────────────────────────────────────────

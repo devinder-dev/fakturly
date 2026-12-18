@@ -5,10 +5,13 @@ import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
   createTestUser,
+  createTestOrganization,
+  withUserId,
   loginAs,
   authed,
   clearRateLimits,
   cleanupUsers,
+  cleanupOrganizations,
   uniqueSuffix,
   testPasswordHash,
   prisma
@@ -17,6 +20,7 @@ import { VatRate } from '../../src/lib/money.ts'
 import { canTransition } from '../../src/services/invoice.service.ts'
 
 let app: FastifyInstance
+let organizationId: string
 const suffix = uniqueSuffix()
 const ADMIN_EMAIL = `inv-admin-${suffix}@fakturly.se`
 
@@ -43,7 +47,8 @@ const invoiceBody = (clientId: string, overrides: Record<string, unknown> = {}) 
 beforeAll(async () => {
   app = await buildTestApp()
 
-  adminId = (await createTestUser(ADMIN_EMAIL, 'ADMIN')).id
+  organizationId = (await createTestOrganization()).id
+  adminId = (await createTestUser(organizationId, ADMIN_EMAIL, 'ADMIN')).id
   userIds.push(adminId)
   adminToken = (await loginAs(app, ADMIN_EMAIL, '198.51.100.60')).accessToken
 
@@ -55,8 +60,8 @@ beforeAll(async () => {
     email: `inv-bob-${suffix}@kund.se`,
     name: 'Bob AB'
   })
-  alice = a.json().client
-  bob = b.json().client
+  alice = await withUserId(a.json().client)
+  bob = await withUserId(b.json().client)
   userIds.push(alice.userId, bob.userId)
 
   await prisma.user.updateMany({
@@ -68,6 +73,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await cleanupUsers(userIds)
+  await cleanupOrganizations([organizationId])
   // NOTE: the invoice-number counter is deliberately NOT reset here.
   //
   // It is monotonic by design — rewinding it while invoices bearing those
@@ -243,8 +249,16 @@ describe('🎯 IDOR — reading invoices', () => {
   let bobInvoiceId: string
 
   beforeAll(async () => {
-    aliceInvoiceId = (await asAdmin()('POST', '/invoices', invoiceBody(alice.id))).json().invoice.id
-    bobInvoiceId = (await asAdmin()('POST', '/invoices', invoiceBody(bob.id))).json().invoice.id
+    // Sent, both: a customer never sees a DRAFT (ADR 56), so with drafts
+    // these tests would pass for the wrong reason — Bob's 404 would be about
+    // the status, not about whose invoice it is.
+    const issued = async (clientId: string) => {
+      const id: string = (await asAdmin()('POST', '/invoices', invoiceBody(clientId))).json().invoice.id
+      await asAdmin()('POST', `/invoices/${id}/send`)
+      return id
+    }
+    aliceInvoiceId = await issued(alice.id)
+    bobInvoiceId = await issued(bob.id)
   })
 
   test('Alice can read her own invoice', async () => {

@@ -9,10 +9,13 @@ import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
   createTestUser,
+  createTestOrganization,
+  clientUserId,
   loginAs,
   authed,
   clearRateLimits,
   cleanupUsers,
+  cleanupOrganizations,
   uniqueSuffix,
   prisma
 } from '../helpers.ts'
@@ -21,6 +24,7 @@ import { agingBucket, agingReport, vatReport } from '../../src/services/report.s
 import { runOverdueCheck } from '../../src/services/overdue.service.ts'
 
 let app: FastifyInstance
+let organizationId: string
 const suffix = uniqueSuffix()
 const ADMIN_EMAIL = `rep-admin-${suffix}@fakturly.se`
 
@@ -34,7 +38,8 @@ const AS_OF = new Date('2026-09-04T12:00:00Z')
 
 beforeAll(async () => {
   app = await buildTestApp()
-  userIds.push((await createTestUser(ADMIN_EMAIL, 'ADMIN')).id)
+  organizationId = (await createTestOrganization()).id
+  userIds.push((await createTestUser(organizationId, ADMIN_EMAIL, 'ADMIN')).id)
   adminToken = (await loginAs(app, ADMIN_EMAIL, '198.51.100.170')).accessToken
 
   const created = await asAdmin()('POST', '/clients', {
@@ -42,8 +47,8 @@ beforeAll(async () => {
     name: `Rapport AB ${suffix}`
   })
   clientId = created.json().client.id
-  userIds.push(created.json().client.userId)
-  const clientUser = await createTestUser(`rep-kund2-${suffix}@kund.se`, 'CLIENT')
+  userIds.push((await clientUserId(created.json().client.id)))
+  const clientUser = await createTestUser(organizationId, `rep-kund2-${suffix}@kund.se`, 'CLIENT')
   userIds.push(clientUser.id)
   clientToken = (await loginAs(app, clientUser.email, '198.51.100.171')).accessToken
 
@@ -64,6 +69,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await cleanupUsers(userIds)
+  await cleanupOrganizations([organizationId])
   await clearRateLimits()
 })
 
@@ -83,7 +89,7 @@ describe('aging buckets', () => {
 
 describe('GET /reports/aging', () => {
   test('🔑 places each invoice in the right bucket, as of a date', async () => {
-    const report = await agingReport(AS_OF)
+    const report = await agingReport(organizationId, AS_OF)
     const mine = report.rows.find((r) => r.clientId === clientId)
 
     expect(mine).toBeDefined()
@@ -97,7 +103,7 @@ describe('GET /reports/aging', () => {
   })
 
   test('the late buckets include accrued interest — what is actually owed', async () => {
-    const report = await agingReport(AS_OF)
+    const report = await agingReport(organizationId, AS_OF)
     const mine = report.rows.find((r) => r.clientId === clientId)!
     const gross = 100_000 + 25_000 + 10_000 + 600
 
@@ -107,7 +113,7 @@ describe('GET /reports/aging', () => {
   })
 
   test('rows sum to totals, bucket by bucket', async () => {
-    const report = await agingReport(AS_OF)
+    const report = await agingReport(organizationId, AS_OF)
     for (const key of ['current', 'days1to30', 'days31to60', 'days61to90', 'over90', 'totalOre'] as const) {
       const summed = report.rows.reduce((n, r) => n + r[key], 0)
       expect(summed).toBe(report.totals[key])
@@ -115,7 +121,7 @@ describe('GET /reports/aging', () => {
   })
 
   test('the same report a year later has everything over 90', async () => {
-    const report = await agingReport(new Date('2027-09-04T12:00:00Z'))
+    const report = await agingReport(organizationId, new Date('2027-09-04T12:00:00Z'))
     const mine = report.rows.find((r) => r.clientId === clientId)!
     expect(mine.over90).toBe(mine.totalOre)
     // "As of" is an argument, so an auditor's "how did it look at year end"
@@ -149,8 +155,8 @@ describe('GET /reports/vat', () => {
     // The three invoices were sent "now" — sentAt is the real clock.
     const from = new Date(Date.now() - 60_000)
     const to = new Date(Date.now() + 60_000)
-    const before = await vatReport(new Date(from.getTime() - 1), from)
-    const report = await vatReport(from, to)
+    const before = await vatReport(organizationId, new Date(from.getTime() - 1), from)
+    const report = await vatReport(organizationId, from, to)
 
     const r25 = report.rows.find((r) => r.vatRate === 2500)!
     const r6 = report.rows.find((r) => r.vatRate === 600)!
@@ -172,9 +178,9 @@ describe('GET /reports/vat', () => {
     await asAdmin()('POST', `/invoices/${id}/send`)
 
     const from = new Date(Date.now() - 60_000)
-    const mid = await vatReport(from, new Date(Date.now() + 60_000))
+    const mid = await vatReport(organizationId, from, new Date(Date.now() + 60_000))
     await asAdmin()('POST', `/invoices/${id}/credit-note`)
-    const after = await vatReport(from, new Date(Date.now() + 60_000))
+    const after = await vatReport(organizationId, from, new Date(Date.now() + 60_000))
 
     const net25 = (r: typeof mid) => r.rows.find((x) => x.vatRate === 2500)?.netOre ?? 0
     const vat25 = (r: typeof mid) => r.rows.find((x) => x.vatRate === 2500)?.vatOre ?? 0
@@ -203,7 +209,12 @@ describe('GET /reports/sie', () => {
     const res = await asAdmin()('GET', '/reports/sie?year=2026')
 
     expect(res.statusCode).toBe(200)
-    expect(res.headers['content-disposition']).toContain('fakturly-2026.se')
+    // Named by whose books they are — the organisationsnummer's digits, never
+    // the company name, which would reach the header unescaped.
+    const { orgNumber } = await prisma.organization.findUniqueOrThrow({ where: { id: organizationId } })
+    expect(res.headers['content-disposition']).toBe(
+      `attachment; filename="${orgNumber.replace('-', '')}-2026.se"`
+    )
 
     const bytes = res.rawPayload
     // "Kundfordringar" is ASCII; "Påminnelseavgifter" is not — its å must
@@ -225,6 +236,17 @@ describe('GET /reports/sie', () => {
       expect(amounts.length).toBeGreaterThanOrEqual(2)
       expect(amounts.reduce((a, b) => a + b, 0)).toBe(0)
     }
+  })
+
+  test('🏢 #FNAMN and #ORGNR name the caller\'s own organization', async () => {
+    // Each tenant imports the file into its own bookkeeping, which checks
+    // these two lines. Before ADR 56 they came from env.COMPANY_*, the same
+    // for everyone.
+    const organization = await prisma.organization.findUniqueOrThrow({ where: { id: organizationId } })
+    const text = (await asAdmin()('GET', '/reports/sie?year=2026')).rawPayload.toString('latin1')
+
+    expect(text).toContain(`#FNAMN "${organization.name}"`)
+    expect(text).toContain(`#ORGNR ${organization.orgNumber}`)
   })
 
   test('an invoice becomes 1510 against revenue and VAT per rate', async () => {

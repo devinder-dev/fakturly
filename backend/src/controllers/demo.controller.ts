@@ -6,7 +6,7 @@ import { DEMO_ACCOUNTS } from '../demo/seed.ts'
 /**
  * GET /demo
  *
- * Returns the two demo logins. The passwords are in the response body, which
+ * Returns the three demo logins. The passwords are in the response body, which
  * is the single deliberate exception to the rule that a password never
  * leaves the server: these are published on the landing page anyway, and the
  * route only exists when DEMO_MODE is on.
@@ -21,7 +21,10 @@ export async function getDemoAccounts(_request: FastifyRequest, reply: FastifyRe
     .send({
       accounts: [
         { role: 'ADMIN', ...DEMO_ACCOUNTS.admin },
-        { role: 'CLIENT', ...DEMO_ACCOUNTS.client }
+        { role: 'CLIENT', ...DEMO_ACCOUNTS.client },
+        // The second company's admin (phase 6): two companies, so a visitor
+        // can see that each admin sees only their own.
+        { role: 'ADMIN', ...DEMO_ACCOUNTS.otherAdmin }
       ],
       resetsNightly: true
     })

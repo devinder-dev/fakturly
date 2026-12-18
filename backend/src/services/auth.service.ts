@@ -28,6 +28,8 @@ import {
 } from './token.service.ts'
 import * as userRepository from '../repositories/user.repository.ts'
 import * as refreshTokenRepository from '../repositories/refreshToken.repository.ts'
+import * as clientRepository from '../repositories/client.repository.ts'
+import { captureException } from '../lib/sentry.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
 import { redeemPasswordToken } from './passwordToken.service.ts'
 import { InvalidCredentialsError, UnauthenticatedError } from '../lib/errors.ts'
@@ -39,12 +41,23 @@ export type RequestContext = {
   userAgent?: string | undefined
 }
 
+/** Who a session belongs to, as the API reports it. Never the password hash. */
+export type SessionUser = {
+  id: string
+  email: string
+  role: Role
+  /** Staff only: the name is for display ("which company am I working in"),
+   *  the id is what the token carries. Null for a customer login, which
+   *  belongs to no organization — its sellers are at GET /clients/me. */
+  organization: { id: string; name: string } | null
+}
+
 export type AuthResult = {
   accessToken: string
   /** Raw refresh token — the controller puts this in an httpOnly cookie. */
   refreshToken: string
   refreshTokenExpiresAt: Date
-  user: { id: string; email: string; role: Role }
+  user: SessionUser
 }
 
 /**
@@ -55,13 +68,16 @@ export type AuthResult = {
  * revoked together if theft is detected.
  */
 async function issueTokenPair(
-  user: { id: string; email: string; role: Role },
+  user: SessionUser,
   familyId: string,
   context: RequestContext,
   /** When rotating: the token being spent, marked in the same transaction. */
   rotatingTokenId?: string
 ): Promise<AuthResult> {
-  const access = createAccessToken(user.id, user.role)
+  // `user` was just read from the database by login or refresh, so the
+  // organization in the new token is the CURRENT one — refresh never copies
+  // the claim forward from the token it replaces.
+  const access = createAccessToken(user.id, user.role, user.organization?.id ?? null)
   const refresh = createRefreshToken()
 
   await refreshTokenRepository.createRefreshToken(
@@ -80,7 +96,16 @@ async function issueTokenPair(
     accessToken: access.token,
     refreshToken: refresh.token,
     refreshTokenExpiresAt: refresh.expiresAt,
-    user: { id: user.id, email: user.email, role: user.role }
+    // Built field by field: the caller passes an AuthUser, which still holds
+    // the password hash. Spreading it would put the hash in the response.
+    user: {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      organization: user.organization
+        ? { id: user.organization.id, name: user.organization.name }
+        : null
+    }
   }
 }
 
@@ -117,6 +142,9 @@ export async function login(
     await record({
       action: AuditAction.LOGIN_BLOCKED_RATE_LIMIT,
       resource: AuditResource.USER,
+      // Not looked up: the block happens BEFORE touching the database, so
+      // a flood of guesses cannot become a flood of queries.
+      organizationId: null,
       email,
       ipAddress: context.ip,
       userAgent: context.userAgent
@@ -143,6 +171,9 @@ export async function login(
       action: AuditAction.LOGIN_FAILED,
       resource: AuditResource.USER,
       userId: user?.id ?? null,
+      // A failed login against a staff account is that organization's
+      // business — its admin should see someone guessing at a colleague.
+      organizationId: user?.organization?.id ?? null,
       email,
       resourceId: user?.id ?? null,
       ipAddress: context.ip,
@@ -166,17 +197,44 @@ export async function login(
       action: AuditAction.PASSWORD_REHASHED,
       resource: AuditResource.USER,
       userId: user.id,
+      organizationId: user.organization?.id ?? null,
       resourceId: user.id,
       ipAddress: context.ip
     })
   }
 
+  // A login can only know a password its owner chose: provisioning stores a
+  // random one that is never sent anywhere. So a successful check here means
+  // the login IS activated, and a NULL passwordSetAt is wrong — a backfill
+  // that missed, a row written by hand. Left alone, the next seller to add
+  // this customer would send an invite instead of "log in as usual". One
+  // write, on the first such login only; LOGIN_SUCCESS below is the record.
+  if (user.passwordSetAt === null) {
+    await userRepository.markPasswordSetIfUnset(user.id, new Date())
+  }
+
   const result = await issueTokenPair(user, createTokenFamilyId(), context)
+
+  // The sellers' "inbjudan ej accepterad" goes away here, per customer
+  // record (ADR 56, phase 5). A sign-in, not a refresh: the marker means
+  // "has signed in since this seller added them". Never fails the login —
+  // the person proved who they are; a missed marker only leaves a resend
+  // button showing, and the next sign-in sets it.
+  try {
+    await clientRepository.markSignedIn(user.id, new Date())
+  } catch (error) {
+    console.error('[auth] could not mark customer records as signed in', {
+      userId: user.id,
+      error: error instanceof Error ? error.message : String(error)
+    })
+    captureException(error, { userId: user.id })
+  }
 
   await record({
     action: AuditAction.LOGIN_SUCCESS,
     resource: AuditResource.USER,
     userId: user.id,
+    organizationId: user.organization?.id ?? null,
     email: user.email,
     resourceId: user.id,
     ipAddress: context.ip,
@@ -240,6 +298,7 @@ export async function refresh(
       action: AuditAction.TOKEN_THEFT_DETECTED,
       resource: AuditResource.REFRESH_TOKEN,
       userId: stored.userId,
+      organizationId: await userRepository.findOrganizationIdOfUser(stored.userId),
       resourceId: stored.familyId,
       ipAddress: context.ip,
       userAgent: context.userAgent
@@ -269,6 +328,7 @@ export async function refresh(
     action: AuditAction.TOKEN_REFRESHED,
     resource: AuditResource.REFRESH_TOKEN,
     userId: user.id,
+    organizationId: user.organization?.id ?? null,
     resourceId: stored.familyId,
     ipAddress: context.ip,
     userAgent: context.userAgent
@@ -328,6 +388,9 @@ export async function logout(
       action: AuditAction.LOGOUT,
       resource: AuditResource.USER,
       userId,
+      // Looked up rather than read from the access token: logout also works
+      // with only the refresh cookie, and then there are no claims at all.
+      organizationId: await userRepository.findOrganizationIdOfUser(userId),
       resourceId: familyId,
       ipAddress: context.ip,
       userAgent: context.userAgent

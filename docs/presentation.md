@@ -24,7 +24,8 @@ If you only get thirty seconds, that is the thirty seconds.
 
 ## 1. Open the landing page, log in as admin (1 min)
 
-**Show:** the landing page, the two demo buttons, the dashboard.
+**Show:** the landing page, the three demo buttons (two companies' admins and
+one customer of both), the dashboard.
 
 **Say:** the demo accounts are published on purpose, and the whole dataset is
 rebuilt every night by the same code that creates real invoices. The dashboard

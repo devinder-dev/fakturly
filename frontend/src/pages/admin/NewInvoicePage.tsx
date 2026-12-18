@@ -12,6 +12,7 @@ import { useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import { api, ApiError } from '../../lib/api.ts'
+import { useOrganization } from '../../lib/organization.ts'
 import type { ClientListResponse, Invoice } from '../../lib/types.ts'
 import {
   Button,
@@ -66,7 +67,12 @@ export function NewInvoicePage() {
   const navigate = useNavigate()
 
   const [clientId, setClientId] = useState('')
-  const [dueDate, setDueDate] = useState(defaultDueDate())
+  // null = "the default", which follows the company's payment terms once
+  // they have loaded; a date the admin picked is theirs and stays.
+  const [pickedDueDate, setDueDate] = useState<string | null>(null)
+  const organization = useOrganization()
+  const termsDays = organization.data?.paymentTermsDays ?? 30
+  const dueDate = pickedDueDate ?? defaultDueDate(termsDays)
   const [lines, setLines] = useState<LineDraft[]>([emptyLine()])
 
   const clients = useQuery({
@@ -149,6 +155,11 @@ export function NewInvoicePage() {
               required
               value={dueDate}
               onChange={(event) => setDueDate(event.target.value)}
+              hint={
+                pickedDueDate === null
+                  ? `Förvalt: ${termsDays} dagar, enligt betalningsvillkoret i företagsinställningarna.`
+                  : undefined
+              }
             />
           </div>
         </Card>
@@ -288,9 +299,35 @@ export function NewInvoicePage() {
   )
 }
 
-/** 30 days out, the common Swedish default. */
-function defaultDueDate(): string {
-  const date = new Date()
-  date.setDate(date.getDate() + 30)
-  return date.toISOString().slice(0, 10)
+/**
+ * Today plus the company's payment terms (30 days until they load — the
+ * common Swedish default), as YYYY-MM-DD on Stockholm's calendar.
+ *
+ * Stockholm, not the browser's zone: the invoice is Swedish, the PDF prints
+ * its dates on Stockholm's calendar (ADR 56, phase 4), and an admin
+ * travelling — or a laptop left on UTC — must not issue an invoice due a
+ * day off. Not toISOString() either: that is UTC, and between midnight and
+ * 01:00 (02:00 in summer) UTC is still on yesterday.
+ *
+ * Two steps: find today's DATE in Stockholm, then add whole days to that
+ * date in UTC. UTC has no daylight-saving jumps, so "+30 days" is always 30
+ * calendar days, whatever clocks did in between.
+ *
+ * The date is read with formatToParts, by part TYPE, not by splitting a
+ * formatted string: "2026-12-10" is how sv-SE happens to print a date
+ * today, and a locale's format is the browser's ICU data to change, not a
+ * contract (round 10).
+ */
+export function defaultDueDate(termsDays: number, now = new Date()): string {
+  const parts = STOCKHOLM_CALENDAR.formatToParts(now)
+  const part = (type: 'year' | 'month' | 'day') => Number(parts.find((p) => p.type === type)?.value)
+  return new Date(Date.UTC(part('year'), part('month') - 1, part('day') + termsDays)).toISOString().slice(0, 10)
 }
+
+/** Stockholm's calendar date. en-US only for its plain 0–9 digits. */
+const STOCKHOLM_CALENDAR = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Europe/Stockholm',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric'
+})

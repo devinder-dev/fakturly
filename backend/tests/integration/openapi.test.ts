@@ -7,7 +7,7 @@
 
 import { describe, test, expect, beforeAll } from 'bun:test'
 import type { FastifyInstance } from 'fastify'
-import { buildTestApp } from '../helpers.ts'
+import { buildTestApp, registeredRoutes } from '../helpers.ts'
 import { buildOpenApiDocument } from '../../src/docs/openapi.ts'
 
 let app: FastifyInstance
@@ -18,43 +18,6 @@ beforeAll(async () => {
 
 /** Routes we deliberately leave out of the reference. */
 const UNDOCUMENTED = new Set(['GET /docs', 'GET /docs/openapi.json'])
-
-/**
- * Parses `printRoutes({ commonPrefix: false })`, which draws a tree:
- *
- *   ├── /invoices (POST, GET, HEAD)
- *   │   └── /:id (GET, HEAD, DELETE)
- *   │       ├── /pdf (GET, HEAD)
- *
- * Each line is a path segment at a depth given by its indentation; the full
- * path is the segments of its ancestors joined. HEAD and OPTIONS are
- * Fastify's own additions and are dropped.
- */
-function registeredRoutes(): Set<string> {
-  const lines = app.printRoutes({ commonPrefix: false }).split('\n').filter(Boolean)
-  const stack: string[] = []
-  const routes = new Set<string>()
-
-  for (const line of lines) {
-    const match = line.match(/^([│ ]*)(?:├── |└── )(\S+)(?: \(([^)]+)\))?/)
-    if (!match) continue
-
-    const depth = Math.floor(match[1]!.length / 4)
-    const segment = match[2]!
-    const methods = match[3]?.split(', ') ?? []
-
-    stack.length = depth
-    stack.push(segment)
-
-    const path = stack.join('').replace(/\/:(\w+)/g, '/{$1}')
-    for (const method of methods) {
-      if (method === 'HEAD' || method === 'OPTIONS') continue
-      routes.add(`${method} ${path}`)
-    }
-  }
-
-  return routes
-}
 
 function documentedRoutes(): Set<string> {
   const document = buildOpenApiDocument()
@@ -69,7 +32,7 @@ function documentedRoutes(): Set<string> {
 
 describe('the OpenAPI document', () => {
   test('🔑 documents every registered route', () => {
-    const registered = registeredRoutes()
+    const registered = registeredRoutes(app)
     const documented = documentedRoutes()
 
     const missing = [...registered].filter((r) => !documented.has(r) && !UNDOCUMENTED.has(r) && !r.startsWith('OPTIONS'))
@@ -78,13 +41,13 @@ describe('the OpenAPI document', () => {
   })
 
   test('🔑 documents no route that does not exist', () => {
-    const registered = registeredRoutes()
+    const registered = registeredRoutes(app)
     const stale = [...documentedRoutes()].filter((r) => !registered.has(r))
     expect(stale).toEqual([])
   })
 
   test('the parser sees the routes we know exist', () => {
-    const registered = registeredRoutes()
+    const registered = registeredRoutes(app)
     expect(registered.has('POST /auth/login')).toBe(true)
     expect(registered.has('GET /invoices/{id}/pdf')).toBe(true)
     expect(registered.has('POST /invoices/{id}/credit-note')).toBe(true)

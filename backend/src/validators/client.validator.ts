@@ -1,6 +1,7 @@
 // client.validator.ts — Zod schemas for client endpoints.
 
 import { z } from 'zod'
+import { customerNameSchema, customerAddressSchema } from './auth.validator.ts'
 
 /**
  * A cuid path parameter.
@@ -44,9 +45,11 @@ export const listQuerySchema = z.object({
  */
 export const updateClientSchema = z
   .object({
-    name: z.string().trim().min(1, 'Namn krävs').max(200),
+    // One readable line each: both are printed on PDFs and the name opens
+    // every email we send the customer ("Hej <name>,") — validators/text.ts.
+    name: customerNameSchema,
     phone: z.string().trim().max(50).nullable(),
-    address: z.string().trim().max(500).nullable()
+    address: customerAddressSchema.nullable()
   })
   .partial()
   .refine((data) => Object.keys(data).length > 0, {

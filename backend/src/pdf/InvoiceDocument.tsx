@@ -27,28 +27,61 @@
 // This file is presentation only. Every number arrives already calculated;
 // the only arithmetic is grouping VAT by rate for the totals block, and
 // that is a sum of stored integers.
+//
+// PAGINATION — no dynamic nodes, on purpose (ADR 56, round 8). react-pdf's
+// default engine lays a document out once, and then a SECOND time, page by
+// page, if the tree holds any `render` prop. From the 11th page on, that
+// second pass hands pdfkit garbage coordinates ("unsupported number:
+// -8.26e+21") and the whole render throws. Any render prop does it — even
+// one returning a constant — and the length of the lines only decides how
+// soon the 11th page comes. "Sida X av Y" was our only render prop, so it
+// is gone: every page names its document instead, which needs no second
+// pass. A test renders 200 lines of 500 characters (over 40 pages) to keep it so.
 
 import { Document, Page, Text, View, StyleSheet } from '@react-pdf/renderer'
 import { formatOre, totalDueOre } from '../lib/money.ts'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
-import type { ClientRecord } from '../repositories/client.repository.ts'
+
+/**
+ * The buyer as the document names it: frozen on an issued invoice, the
+ * customer as it is now on a draft (pdf.service's buyerFor picks).
+ */
+export type BuyerDetails = {
+  name: string
+  /** null: no address on file; the line is left out. */
+  address: string | null
+  email: string
+}
 
 export type SellerDetails = {
   name: string
   address: string
   orgNumber: string
-  vatNumber: string
+  /** null: not VAT-registered; the line is left out. */
+  vatNumber: string | null
   email: string
-  bankgiro: string
+  /** null: no bankgiro; the payment block shows only the OCR and amount. */
+  bankgiro: string | null
+  /** Whether the seller holds F-skatt; the footer states it only if so. */
+  fSkatt: boolean
 }
 
 export type InvoiceDocumentProps = {
   invoice: InvoiceRecord
-  client: ClientRecord
+  client: BuyerDetails
   seller: SellerDetails
+  /** Payment terms in days, from the printed invoice date to the due date. */
+  termsDays: number
   ocrReference: string
   /** Statutory reminder fee, stated as a term on the invoice. */
   reminderFeeOre: number
+  /**
+   * The public demo: every visitor shares one company and can download its
+   * PDFs, and a line description or customer address is free text — so a
+   * visitor could write "pay to bankgiro …" for the next one to find. The
+   * banner says, on the document itself, that it is not a real invoice.
+   */
+  demo?: boolean
 }
 
 const styles = StyleSheet.create({
@@ -158,13 +191,39 @@ const styles = StyleSheet.create({
   }
 })
 
-const date = (value: Date) => value.toLocaleDateString('sv-SE')
+// Stockholm's calendar, not the server's: on Render the process runs in UTC,
+// and an invoice issued at 00:30 Swedish time would otherwise print the day
+// before.
+const date = (value: Date) => value.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })
 
 /** An amount without its currency, for table cells where the unit is implied. */
 const plain = (ore: number) => formatOre(ore, '').trim()
 
 /** "25 %" from basis points. */
 const vatPercent = (basisPoints: number) => `${basisPoints / 100} %`
+
+/**
+ * A line whose description is shorter than this is kept whole on one page
+ * (wrap={false}): two or three printed lines, so moving it to the next page
+ * wastes little, and a row cut in half is harder to read. A longer one may
+ * split across the page break — kept whole, a 500-character row (about
+ * eleven printed lines) would leave a gap of up to a third of a page.
+ */
+export const SHORT_ROW_CHARS = 120
+
+/**
+ * The table head moves to the next page unless this much of the first row
+ * fits under it (one printed line plus the row's padding), so a page never
+ * ends on a head with no lines.
+ */
+const HEAD_PRESENCE_AHEAD = 30
+
+/**
+ * The totals stay whole and start on a page where this much of what follows
+ * — the payment block — fits too: "Att betala" and how to pay it belong
+ * together.
+ */
+const TOTALS_PRESENCE_AHEAD = 60
 
 /**
  * Groups line VAT by rate for the totals block.
@@ -192,8 +251,10 @@ export function InvoiceDocument({
   invoice,
   client,
   seller,
+  termsDays,
   ocrReference,
-  reminderFeeOre
+  reminderFeeOre,
+  demo = false
 }: InvoiceDocumentProps) {
   const currency = invoice.currency
   const due = totalDueOre(invoice)
@@ -216,6 +277,11 @@ export function InvoiceDocument({
           <View>
             <Text style={styles.title}>{kind.toUpperCase()}</Text>
             <Text style={{ color: '#64748b', marginTop: 2 }}>{seller.name}</Text>
+            {demo && (
+              <Text style={{ ...styles.status, color: '#b91c1c' }}>
+                DEMO – INTE EN RIKTIG FAKTURA. BETALA INTE.
+              </Text>
+            )}
             {isPaid && invoice.paidAt && (
               <Text style={styles.status}>BETALD {date(invoice.paidAt)}</Text>
             )}
@@ -269,13 +335,13 @@ export function InvoiceDocument({
             <Text>{seller.address}</Text>
             <Text>{seller.email}</Text>
             <Text>Org.nr {seller.orgNumber}</Text>
-            <Text>Momsreg.nr {seller.vatNumber}</Text>
+            {seller.vatNumber !== null && <Text>Momsreg.nr {seller.vatNumber}</Text>}
           </View>
         </View>
 
         {/* ── Lines ──────────────────────────────────────────── */}
         <View style={styles.table}>
-          <View style={styles.tableHead}>
+          <View style={styles.tableHead} minPresenceAhead={HEAD_PRESENCE_AHEAD}>
             <Text style={styles.colDescription}>Beskrivning</Text>
             <Text style={styles.colQty}>Antal</Text>
             <Text style={styles.colPrice}>À-pris</Text>
@@ -284,7 +350,7 @@ export function InvoiceDocument({
           </View>
 
           {invoice.items.map((item) => (
-            <View key={item.id} style={styles.row} wrap={false}>
+            <View key={item.id} style={styles.row} wrap={item.description.length >= SHORT_ROW_CHARS}>
               <Text style={styles.colDescription}>{item.description}</Text>
               <Text style={styles.colQty}>{item.quantity}</Text>
               <Text style={styles.colPrice}>{plain(item.unitPriceOre)}</Text>
@@ -295,7 +361,7 @@ export function InvoiceDocument({
         </View>
 
         {/* ── Totals ─────────────────────────────────────────── */}
-        <View style={styles.totals}>
+        <View style={styles.totals} wrap={false} minPresenceAhead={TOTALS_PRESENCE_AHEAD}>
           <View style={styles.totalRow}>
             <Text style={styles.totalLabel}>Netto</Text>
             <Text>{formatOre(invoice.netTotalOre, currency)}</Text>
@@ -338,10 +404,12 @@ export function InvoiceDocument({
         {/* ── Payment ────────────────────────────────────────── */}
         {showPayment && (
           <View style={styles.payment}>
-            <View style={styles.paymentBlock}>
-              <Text style={styles.paymentLabel}>Bankgiro</Text>
-              <Text style={styles.paymentValue}>{seller.bankgiro}</Text>
-            </View>
+            {seller.bankgiro !== null && (
+              <View style={styles.paymentBlock}>
+                <Text style={styles.paymentLabel}>Bankgiro</Text>
+                <Text style={styles.paymentValue}>{seller.bankgiro}</Text>
+              </View>
+            )}
             <View style={styles.paymentBlock}>
               <Text style={styles.paymentLabel}>OCR / referens</Text>
               <Text style={styles.paymentValue}>{ocrReference}</Text>
@@ -370,18 +438,27 @@ export function InvoiceDocument({
           </Text>
         ) : (
           <Text style={styles.terms}>
-            Betalningsvillkor 30 dagar. Efter förfallodatum debiteras dröjsmålsränta enligt
+            Betalningsvillkor {termsDays} dagar. Efter förfallodatum debiteras dröjsmålsränta enligt
             räntelagen (referensränta + 8 procentenheter) samt lagstadgad påminnelseavgift om{' '}
             {formatOre(reminderFeeOre, currency)}. Ange OCR-referensen vid betalning.
           </Text>
         )}
 
-        {/* ── Footer ─────────────────────────────────────────── */}
+        {/*
+          ── Footer ───────────────────────────────────────────
+          Repeated on every page. Static text only: see PAGINATION at the
+          top — a `render` prop here ("Sida X av Y") crashes any document
+          of 11 pages or more. The document's own name and number tell a
+          loose page where it belongs.
+        */}
         <View style={styles.footer} fixed>
           <Text>
-            {seller.name} · Org.nr {seller.orgNumber} · Godkänd för F-skatt
+            {seller.name} · Org.nr {seller.orgNumber}
+            {seller.fSkatt ? ' · Godkänd för F-skatt' : ''}
           </Text>
-          <Text render={({ pageNumber, totalPages }) => `Sida ${pageNumber} av ${totalPages}`} />
+          <Text>
+            {kind} {invoice.invoiceNumber}
+          </Text>
         </View>
       </Page>
     </Document>

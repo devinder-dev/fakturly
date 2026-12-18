@@ -46,15 +46,22 @@ export async function authenticate(request: FastifyRequest): Promise<void> {
 
   // Attach the caller for handlers and for authorize() to read.
   //
-  // Note what is here: an id and a role, nothing else. If a handler needs the
-  // user's email it must load it from the database. The token is base64 and
-  // readable by anyone holding it, so it carries no PII — and re-reading from
-  // the database also means a role changed five minutes ago is not stale for
-  // the remaining life of the token.
-  request.authUser = {
-    id: claims.sub,
-    role: claims.role,
-    jti: claims.jti,
-    expiresAtEpoch: claims.exp
+  // Note what is here: an id, a role and an organization id, nothing else. If
+  // a handler needs the user's email it must load it from the database. The
+  // token is base64 and readable by anyone holding it, so it carries no PII —
+  // and re-reading from the database also means a role changed five minutes
+  // ago is not stale for the remaining life of the token.
+  //
+  // organizationId is the tenant every staff query filters on. It comes from
+  // the signed token, so no header, body or URL can choose it. A customer has
+  // none. verifyAccessToken already refused every other combination; the
+  // check is repeated rather than papered over with a fallback, because an
+  // admin with an EMPTY org is exactly the state that must never exist.
+  const base = { id: claims.sub, jti: claims.jti, expiresAtEpoch: claims.exp }
+  if (claims.role === 'ADMIN') {
+    if (!claims.org) throw new UnauthenticatedError()
+    request.authUser = { ...base, role: 'ADMIN', organizationId: claims.org }
+  } else {
+    request.authUser = { ...base, role: 'CLIENT', organizationId: null }
   }
 }

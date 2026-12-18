@@ -9,6 +9,7 @@ import { describe, test, expect, beforeAll, afterAll, afterEach, spyOn } from 'b
 import type { FastifyInstance } from 'fastify'
 import { buildTestApp, clearRateLimits } from '../helpers.ts'
 import { redis } from '../../src/lib/redis.ts'
+import { prisma } from '../../src/lib/prisma.ts'
 
 let app: FastifyInstance
 
@@ -81,4 +82,17 @@ describe('/health/ready — readiness', () => {
       spy.mockRestore()
     }
   }, 10_000)
+})
+
+describe('every database statement is bounded (ADR 51)', () => {
+  test('the app\'s pool runs with Postgres\'s statement_timeout at 15 s', async () => {
+    // What keeps a stalled query from hanging a request — including the
+    // writes awaited inside login() (markSignedIn, markPasswordSetIfUnset):
+    // Postgres cancels any statement after 15 s, time spent waiting for a
+    // row lock included. Asked through the app's own client, so a pool
+    // built without the setting fails here, not in an outage. (Waiting for
+    // a free pooled connection is bounded separately, at 5 s.)
+    const [row] = await prisma.$queryRaw<Array<{ statement_timeout: string }>>`SHOW statement_timeout`
+    expect(row?.statement_timeout).toBe('15s')
+  })
 })

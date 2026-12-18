@@ -5,10 +5,13 @@ import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
   createTestUser,
+  createTestOrganization,
+  clientUserId,
   loginAs,
   authed,
   clearRateLimits,
   cleanupUsers,
+  cleanupOrganizations,
   uniqueSuffix,
   testPasswordHash,
   prisma
@@ -19,6 +22,7 @@ import { runOverdueCheck } from '../../src/services/overdue.service.ts'
 import * as invoiceRepository from '../../src/repositories/invoice.repository.ts'
 
 let app: FastifyInstance
+let organizationId: string
 const suffix = uniqueSuffix()
 const ADMIN_EMAIL = `cn-admin-${suffix}@fakturly.se`
 const CLIENT_EMAIL = `cn-kund-${suffix}@kund.se`
@@ -37,14 +41,15 @@ const ITEMS = [
 
 beforeAll(async () => {
   app = await buildTestApp()
-  userIds.push((await createTestUser(ADMIN_EMAIL, 'ADMIN')).id)
+  organizationId = (await createTestOrganization()).id
+  userIds.push((await createTestUser(organizationId, ADMIN_EMAIL, 'ADMIN')).id)
   adminToken = (await loginAs(app, ADMIN_EMAIL, '198.51.100.150')).accessToken
 
   const created = await asAdmin()('POST', '/clients', { email: CLIENT_EMAIL, name: 'Kredit AB' })
   clientId = created.json().client.id
-  userIds.push(created.json().client.userId)
+  userIds.push((await clientUserId(created.json().client.id)))
   await prisma.user.update({
-    where: { id: created.json().client.userId },
+    where: { id: (await clientUserId(created.json().client.id)) },
     data: { password: await testPasswordHash() }
   })
   clientToken = (await loginAs(app, CLIENT_EMAIL, '198.51.100.151')).accessToken
@@ -52,6 +57,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await cleanupUsers(userIds)
+  await cleanupOrganizations([organizationId])
   await clearRateLimits()
 })
 
@@ -144,7 +150,7 @@ describe('POST /invoices/:id/credit-note', () => {
 
   test('a PAID invoice cannot be credited — that would be a refund', async () => {
     const original = await issue()
-    await invoiceRepository.markPaid(original.id, { stripePaymentId: `pi_cn_${suffix}`, amountOre: original.grossTotalOre })
+    await invoiceRepository.markPaid(organizationId, original.id, { stripePaymentId: `pi_cn_${suffix}`, amountOre: original.grossTotalOre })
 
     const res = await asAdmin()('POST', `/invoices/${original.id}/credit-note`)
     expect(res.statusCode).toBe(422)

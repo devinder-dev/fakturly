@@ -10,6 +10,8 @@
 
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useAuth } from '../lib/auth.tsx'
+import { useOrganization } from '../lib/organization.ts'
+import { useDemoAccounts } from './DemoLogins.tsx'
 import { Logo } from './Logo.tsx'
 
 type Item = { to: string; label: string; icon: React.ReactNode; admin?: boolean; end?: boolean }
@@ -19,13 +21,18 @@ const ITEMS: Item[] = [
   { to: '/invoices', label: 'Fakturor', icon: <IconDoc />, end: true },
   { to: '/clients', label: 'Kunder', icon: <IconPeople />, admin: true },
   { to: '/reports', label: 'Rapporter', icon: <IconChart />, admin: true },
-  { to: '/audit', label: 'Revisionslogg', icon: <IconShield />, admin: true }
+  { to: '/audit', label: 'Revisionslogg', icon: <IconShield />, admin: true },
+  { to: '/settings', label: 'Företagsinställningar', icon: <IconGear />, admin: true }
 ]
 
 export function AppLayout() {
   const { user, logout } = useAuth()
   const location = useLocation()
   const isAdmin = user?.role === 'ADMIN'
+  // The company this admin works for — every screen is that company's data.
+  // A customer has none: they may buy from several sellers.
+  const organization = useOrganization()
+  const demo = useDemoAccounts()
 
   async function handleLogout() {
     // Clearing the user is enough: the route guard around this layout sees
@@ -44,9 +51,18 @@ export function AppLayout() {
       <aside className="flex items-center justify-between bg-ink-950 px-4 py-3 text-white lg:sticky lg:top-0 lg:h-screen lg:w-64 lg:flex-col lg:items-stretch lg:justify-start lg:px-4 lg:py-6">
         {/* The wordmark goes to the app's start page, not the public landing
             page — a logged-in user clicking the logo expects their own screen. */}
-        <Link to="/app" className="lg:mb-8 lg:px-2">
+        <Link to="/app" className="lg:px-2">
           <Logo tone="light" />
         </Link>
+        {isAdmin && organization.data && (
+          <p
+            className="hidden truncate px-2 pt-2 text-sm font-medium text-slate-300 lg:block"
+            title={organization.data.name}
+          >
+            {organization.data.name}
+          </p>
+        )}
+        <div className="hidden lg:mb-8 lg:block" />
 
         <nav className="flex gap-1 lg:flex-col" aria-label="Huvudmeny">
           {ITEMS.filter((item) => !item.admin || isAdmin).map((item) => (
@@ -69,7 +85,9 @@ export function AppLayout() {
               Logga ut
             </button>
           </div>
-          {isAdmin && (
+          {/* Only where it is true: a real company's admin must never read
+              that their data is wiped at night. */}
+          {isAdmin && demo.data?.resetsNightly && (
             <p className="mt-4 px-2 text-[11px] leading-relaxed text-slate-500">
               Demodata. Återställs varje natt kl 03:00.
             </p>
@@ -119,6 +137,14 @@ function IconChart() {
   return (
     <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
       <path d="M3 17h14" /><path d="M5 14v-4M9 14V6M13 14v-3M17 14V8" />
+    </svg>
+  )
+}
+function IconGear() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <circle cx="10" cy="10" r="2.5" />
+      <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4" />
     </svg>
   )
 }

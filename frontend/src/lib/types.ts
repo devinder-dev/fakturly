@@ -28,7 +28,42 @@ export type Client = {
   phone: string | null
   address: string | null
   createdAt: string
+  /**
+   * Admin's view only: has the person signed in since THIS seller added
+   * them? Per customer record — it says nothing about other sellers.
+   * Absent from a customer's own view.
+   */
+  inviteAccepted?: boolean
 }
+
+// ─────────────────────────────────────────────────────────────
+// The admin's own company — the seller on every invoice
+// ─────────────────────────────────────────────────────────────
+
+export type Organization = {
+  id: string
+  /** Set by Fakturly on request, never by the admin. */
+  name: string
+  /** Fixed: a different number is a different company. "NNNNNN-NNNN". */
+  orgNumber: string
+  /** "SE" + the organisationsnummer's ten digits + "01"; null = not VAT-registered. */
+  vatNumber: string | null
+  address: string
+  /** Where customers' replies to invoice emails go. */
+  email: string
+  /** "NNN-NNNN" or "NNNN-NNNN"; null = card payments only. */
+  bankgiro: string | null
+  fSkatt: boolean
+  /** Default days from issue to due date, 0–365. */
+  paymentTermsDays: number
+  updatedAt: string
+}
+
+/** What PATCH /organization accepts. Every field optional; name and
+ *  orgNumber are refused by the API, so they are not even typed here. */
+export type OrganizationChanges = Partial<
+  Pick<Organization, 'vatNumber' | 'address' | 'email' | 'bankgiro' | 'fSkatt' | 'paymentTermsDays'>
+>
 
 export type InvoiceStatus = 'DRAFT' | 'SENT' | 'PAID' | 'OVERDUE' | 'CREDITED'
 export type InvoiceType = 'INVOICE' | 'CREDIT_NOTE'
@@ -75,6 +110,12 @@ export type Invoice = {
   status: InvoiceStatus
   type: InvoiceType
   currency: string
+  /**
+   * Who issued it. A customer of two sellers sees both sellers' invoices in
+   * one list, and both series start at 0001 — the number alone does not
+   * say whose invoice it is (ADR 56).
+   */
+  seller: { id: string; name: string }
 
   /** Set on a credit note: the invoice it cancels. */
   creditsInvoice: InvoiceReference | null
@@ -169,6 +210,8 @@ export type DemoAccount = {
   email: string
   password: string
   label: string
+  /** Staff only: the demo company this admin belongs to. */
+  organization?: string
 }
 
 export type DemoResponse = {

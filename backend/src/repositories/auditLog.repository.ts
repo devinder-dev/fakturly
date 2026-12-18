@@ -6,10 +6,13 @@
 // that a row, once written, is permanent.
 
 import { prisma } from '../lib/prisma.ts'
+import type { Prisma } from '../generated/prisma/client.ts'
 
 export type AuditEntry = {
   /** Null when the acting user is unknown — e.g. a login for an email that does not exist. */
   userId?: string | null | undefined
+  /** The organization the event belongs to; null for one that belongs to none. */
+  organizationId?: string | null | undefined
   /** What was attempted, when no user matched. This is how credential stuffing becomes visible. */
   email?: string | null | undefined
   action: string
@@ -17,6 +20,8 @@ export type AuditEntry = {
   resourceId?: string | null | undefined
   ipAddress?: string | null | undefined
   userAgent?: string | null | undefined
+  /** What changed, where "something changed" is not evidence enough. */
+  details?: Prisma.InputJsonObject | undefined
 }
 
 /**
@@ -36,19 +41,79 @@ export async function createAuditEntry(entry: AuditEntry): Promise<void> {
   await prisma.auditLog.create({
     data: {
       userId: entry.userId ?? null,
+      organizationId: entry.organizationId ?? null,
       email: entry.email ?? null,
       action: entry.action,
       resource: entry.resource,
       resourceId: entry.resourceId ?? null,
       ipAddress: entry.ipAddress ?? null,
-      userAgent: entry.userAgent ?? null
+      userAgent: entry.userAgent ?? null,
+      ...(entry.details ? { details: entry.details } : {})
     }
+  })
+}
+
+/**
+ * Inserts the row unless one with the same action already exists for the
+ * same record in the same organization. True when THIS call inserted it.
+ *
+ * For events that happen once per record and must be recorded exactly once
+ * however many requests race to record them — the archive's witness, the
+ * hash of a stored document (ADR 56, round 8).
+ *
+ * "Look, and insert if absent" is two statements; two callers can both
+ * look, both find nothing, and both insert. A transaction-scoped advisory
+ * lock on (action, record) makes the pair atomic: the second caller waits
+ * for the first to commit, then finds its row. The lock is a number, not a
+ * table row, and ends with the transaction — nothing else is blocked.
+ *
+ * Still its own transaction, never the caller's: the rule above holds.
+ */
+export async function createAuditEntryOnce(entry: AuditEntry & { resourceId: string }): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`audit-once:${entry.action}:${entry.resourceId}`}, 0))`
+    const existing = await tx.auditLog.findFirst({
+      where: { action: entry.action, resourceId: entry.resourceId, organizationId: entry.organizationId ?? null },
+      select: { id: true }
+    })
+    if (existing) return false
+    await tx.auditLog.create({
+      data: {
+        userId: entry.userId ?? null,
+        organizationId: entry.organizationId ?? null,
+        email: entry.email ?? null,
+        action: entry.action,
+        resource: entry.resource,
+        resourceId: entry.resourceId,
+        ipAddress: entry.ipAddress ?? null,
+        userAgent: entry.userAgent ?? null,
+        ...(entry.details ? { details: entry.details } : {})
+      }
+    })
+    return true
   })
 }
 
 // ─────────────────────────────────────────────────────────────
 // Reading
 // ─────────────────────────────────────────────────────────────
+
+/**
+ * Whether an event has been recorded for a record in an organization.
+ * Served by the (resourceId, action) index, so it is cheap enough to ask on
+ * every download of an issued document.
+ */
+export async function auditEntryExists(
+  organizationId: string | null,
+  action: string,
+  resourceId: string
+): Promise<boolean> {
+  const row = await prisma.auditLog.findFirst({
+    where: { action, resourceId, organizationId },
+    select: { id: true }
+  })
+  return row !== null
+}
 
 export type AuditLogRow = {
   id: string
@@ -78,15 +143,27 @@ export type AuditLogPage = {
 }
 
 /**
- * A page of the log, newest first.
+ * A page of ONE organization's log, newest first.
  *
- * Every filter maps onto an index the schema already has: [action,
- * createdAt], [userId, createdAt]. resourceId is not indexed — "everything
- * that happened to this invoice" is a rare, human-driven query and the table
- * is scanned for it. Worth an index the day it is not rare.
+ * The scope is `organizationId` and nothing else (ADR 56) — never "rows
+ * whose user is one of this organization's staff". An invite is filed under
+ * no organization (it concerns a login, which belongs to none) but carries
+ * the inviting admin's userId. Selecting by staff would show that row for a
+ * brand-new customer and not for someone else's existing one, and the
+ * identical 201 of POST /clients would have been for nothing. The filters
+ * below only narrow WITHIN the scope: another organization's userId or
+ * resourceId matches nothing here, which says nothing about whether it exists.
+ *
+ * [organizationId, createdAt] is the index this reads by. resourceId is not
+ * indexed — "everything that happened to this invoice" is a rare,
+ * human-driven query, scanned within one organization's rows.
  */
-export async function findAuditEntries(filter: AuditLogFilter): Promise<AuditLogPage> {
+export async function findAuditEntries(
+  organizationId: string,
+  filter: AuditLogFilter
+): Promise<AuditLogPage> {
   const where = {
+    organizationId,
     ...(filter.action ? { action: filter.action } : {}),
     ...(filter.resourceId ? { resourceId: filter.resourceId } : {}),
     ...(filter.userId ? { userId: filter.userId } : {})
@@ -103,6 +180,7 @@ export async function findAuditEntries(filter: AuditLogFilter): Promise<AuditLog
         email: true,
         ipAddress: true,
         userAgent: true,
+        details: true,
         createdAt: true,
         user: { select: { email: true } }
       },
@@ -123,6 +201,7 @@ export async function findAuditEntries(filter: AuditLogFilter): Promise<AuditLog
       email: row.email,
       ipAddress: row.ipAddress,
       userAgent: row.userAgent,
+      details: row.details,
       createdAt: row.createdAt
     })),
     total

@@ -7,7 +7,7 @@
 import { describe, test, expect } from 'bun:test'
 import Stripe from 'stripe'
 import { verifyWithStripe } from '../../src/lib/stripe.ts'
-import { WebhookSignatureError } from '../../src/lib/stripe.ts'
+import { WebhookSignatureError, outcomeOfRefusedExpiry } from '../../src/lib/stripe.ts'
 
 const client = new Stripe('sk_test_dummy_key_for_signature_tests')
 const SECRET = 'whsec_test_secret_for_unit_tests'
@@ -39,5 +39,18 @@ describe('verifyWithStripe', () => {
   test('the synchronous SDK call really does throw under Bun — the bug this file pins', async () => {
     const header = await Stripe.webhooks.generateTestHeaderStringAsync({ payload, secret: SECRET })
     expect(() => client.webhooks.constructEvent(payload, header, SECRET)).toThrow(/synchronous/)
+  })
+})
+
+describe('outcomeOfRefusedExpiry — Stripe would not expire a session', () => {
+  // Stripe expires only an OPEN session. When it refuses, the session's
+  // status decides whether the link is dead or may still take money.
+  test.each([
+    ['expired', 'expired'],
+    ['complete', 'paid'],
+    ['open', 'failed'],
+    [null, 'failed']
+  ] as const)('status %p → %p', (status, outcome) => {
+    expect(outcomeOfRefusedExpiry(status)).toBe(outcome)
   })
 })

@@ -208,6 +208,13 @@ removes an entire class of abuse (fake signups, enumeration on register).
 **Rejected:** Public registration with a forced `CLIENT` role. Easier to test,
 but leaves the missing-`Client`-record problem unsolved.
 
+> **Amended by ADR 56 (2026-12-17):** still no public registration, but the
+> first admin of each organization is created by the operator
+> (`bun run org:create`), not by a seed. A customer's login is no longer one
+> per `Client`: an address that already has a login gets a new customer
+> record with the next seller and keeps its one password (phase 5). The demo
+> seeds two companies, each with its own admin, and one customer of both.
+
 ---
 
 ## 14. Access + refresh tokens with rotation and theft detection
@@ -390,6 +397,13 @@ creation in the system behind one row.
 failure leaves a number unused. A gap is explainable; a duplicate is not.
 
 Verified with 50 parallel allocations producing an unbroken 1–50.
+
+> **Amended by ADR 56 (2026-12-17):** the counter is per organization and
+> year (`InvoiceNumberSeries` keyed by `(organizationId, year)`), because the
+> unbroken series Bokföringslagen asks for is the seller's, not the
+> platform's. Every company starts at 0001, so two sellers' invoices can
+> share a number: anything that shows invoices from several sellers to one
+> person (the customer portal) names the seller on each row.
 
 ---
 
@@ -643,6 +657,15 @@ of the truth, and two copies drift.
 ---
 
 ## 38. PDFs are rendered on request, never stored
+
+> **Superseded for issued documents by ADR 56, round 7 (2026-12-09):** an
+> issued invoice or credit note is rendered once, at issue, and the stored
+> bytes are served. Drafts are still rendered on every request.
+>
+> **Also amended by ADR 56, phase 4:** the seller printed on a document is
+> the organization's details, snapshotted onto the invoice when it is
+> issued, not `env.COMPANY_*`. A seller who edits its address later changes
+> its next invoice, never one already sent.
 
 **Decision:** `GET /invoices/:id/pdf` renders the document from the invoice
 row every time, with `@react-pdf/renderer`, behind the same ownership check as
@@ -1156,6 +1179,1086 @@ user types.
 **Found while testing:** three back-to-back e2e runs from localhost hit the
 login rate limit (5/min per IP, in Redis, so it outlives a run). The limiter
 working as designed; recorded because it will look like a flaky test next time.
+
+---
+
+## 56. Multi-tenancy: every row belongs to an organization
+
+*Built in six phases on one branch, merged as one PR. Final as of phase 6
+(2026-12-17): everything below is built. A change after the merge gets a
+dated amendment note here or an entry of its own.*
+
+**Context:** Fakturly had exactly one seller, described by `env.COMPANY_*`,
+and every admin saw every row. A real invoicing SaaS serves many companies
+from one deployment. Every later feature (Bankgiro payments, Fortnox, Peppol)
+is per company, so tenancy comes first and everything after is built
+tenant-scoped from day one.
+
+**Decision — shared tables with a tenant column.** One database, and
+`organizationId` on the tables that hold a company's data. A database or
+schema per tenant isolates harder but multiplies migrations, connections and
+backups by the number of customers. The price of the shared design is that
+isolation depends on every query filtering by tenant, so it is enforced in
+three layers: composite foreign keys in SQL, an explicit
+`organizationId`-first parameter on every tenant repository function, and a
+cross-tenant test suite with a coverage guard. All three are built; the
+phases below say when.
+
+**Phase 1 — every user belongs to an organization:**
+
+- `Organization`: name, `orgNumber` (unique), address, email; optional
+  `vatNumber` (not every business is VAT-registered) and `bankgiro` (card-only
+  is possible); `fSkatt` (default true), `paymentTermsDays` (default 30).
+- `User.organizationId` NOT NULL, foreign key `ON DELETE RESTRICT`: deleting a
+  tenant that still has users is refused, never cascaded.
+- **Migration as expand → backfill → contract**, in one transaction: add the
+  column nullable, insert `org_default` **only if `User` has rows**, backfill,
+  then `SET NOT NULL`. A `DEFAULT` would have passed too, but would have
+  stayed on the column and filed every future user under that org. A fresh
+  database stays empty instead of gaining a phantom company. The placeholder
+  uses what were then `env.ts`'s `COMPANY_*` defaults, since a migration
+  cannot read the environment. Its organisationsnummer `559123-4567` fails the
+  Luhn check digit (as does that bankgiro), so the defaults were changed to
+  `559123-4561` / `SE559123456101` in the review round. The applied migration
+  is left as it is, because editing it would change its checksum. Phase 2's
+  migration corrects the row with an `UPDATE` and adds
+  `CHECK ("orgNumber" ~ '^[0-9]{6}-[0-9]{4}$')`. A deployment that set its own
+  `COMPANY_*` corrects the row once in the company settings (later); the demo
+  replaces it at its next reset.
+- **This migration breaks the previous release. Accepted, and documented.**
+  Old code creates users without `organizationId`, which is now NOT NULL.
+  The container runs `migrate deploy` on boot, and Render keeps the old
+  instance serving until the new one is healthy. So the old code meets the
+  new schema in three situations:
+  - **during a rolling deploy:** `POST /clients` fails until the switch;
+  - **after a failed boot:** the new code fails after migrating, the old
+    instance keeps serving, and the failures continue indefinitely;
+  - **at the nightly demo reset:** the old code wipes everything, then fails
+    to create the admin, which leaves the demo **empty**.
+
+  The zero-downtime alternative is two releases: nullable first, NOT NULL
+  once no old code runs. That doubles the deploys for a demo with no real
+  tenants yet, so it was rejected. **Rollback:** before rolling back the code,
+  run `ALTER TABLE "User" ALTER COLUMN "organizationId" DROP NOT NULL;`. The
+  old release then boots (its `migrate deploy` reports no pending migrations
+  and does not object to the newer one) and can create users again.
+  **Rolling forward again** needs the reverse by hand, because the migration
+  is already recorded as applied and will not run twice: backfill the NULLs,
+  then `SET NOT NULL`. The whole cycle was rehearsed on a scratch database,
+  and the steps are in `docs/deployment.md`. *(Phase 2: once its migration
+  has also run, which is the normal case since both ship in one release, SQL
+  alone no longer reverses it. Customer logins leave their organization and
+  the number series changes its key. The rollback is then the backup taken
+  just before the deploy; `docs/deployment.md` says so first.)*
+- **`org` claim in the access token, required.** An opaque id, not PII, so
+  scoping costs no database lookup per request. A token without it fails
+  verification. A pre-deploy session therefore gets one 401; the frontend's
+  silent refresh then issues a token with `org`, read from the database, never
+  copied from the old token. Accepting org-less tokens would have left callers
+  with no tenant for up to 15 minutes. Verified against a pre-deploy session
+  replayed on the new API: 401 → refresh 200 → retry 200.
+- **Found by the security review of this phase:** fast-jwt's `requiredClaims`
+  checks presence only, and its `allowedIss`/`allowedAud` skip a claim that
+  is *absent*. A token signed with our secret but carrying no `aud` (or no
+  `role`) verified. `requiredClaims` now lists `role`, `iss` and `aud` too,
+  and `org` must be a non-empty string. The new tests failed against the old
+  list before passing against the new one.
+- Admin writes take an `Actor = { userId, organizationId }` built from the
+  verified token (`toActor`), never two loose strings that type-check in
+  either order. `POST /clients` puts the new user in the admin's
+  organization; an `organizationId` in the body is stripped by Zod and has no
+  path into the service.
+- Organizations are created by `bun run org:create` (operator CLI, same Zod
+  schema and service as any write, audited as `ORGANIZATION_CREATED` with no
+  user). An HTTP route would need a role above ADMIN to guard it, and every
+  such role is one more target. The first admin (`bun run seed`) now needs
+  `ADMIN_ORG_NUMBER` and is audited as `ADMIN_CREATED`. That is the only way
+  an ADMIN comes into existence, so every admin has exactly one such row. The
+  seed refuses, with exit code 1, an email that already belongs to another
+  organization or to a non-admin. It never promotes a CLIENT, because that
+  would be a privilege escalation done as a side effect.
+- Identifiers are **normalised before the unique index**: `5591234561` and
+  `559123-4561` are the same company and are stored as `559123-4561`;
+  otherwise the index would let one company register twice. Format checks
+  only for now. The Luhn check digit comes from the identifier library added
+  in wave 1, adopted when it merges.
+- An organisationsnummer is treated as personal data: for an enskild firma
+  it *is* the owner's personnummer. It stays out of error messages, logs and
+  the CLI's output, which prints the organization's name and id instead.
+- **One user = one organization**, and `User.email` stays globally unique.
+  An accountant serving two client companies needs two logins. Accepted to
+  keep the token's single `org` claim honest; a membership table is the
+  upgrade path. *(Amended in phase 2 for customers — see below. The phase-1
+  version left `POST /clients` answering 201 or 409 depending on whether an
+  address existed in any organization: a cross-tenant oracle, and a way for
+  one tenant to block another's customer.)*
+
+**Phase 2 — tenant columns, scoped writes and single-row reads:**
+
+- `organizationId` on `Client`, `Invoice`, `Transaction` (denormalised: a
+  ledger row is never updated, so the copy cannot drift, and ledger reports
+  filter without a join) and `AuditLog` (nullable: an unknown email's failed
+  login belongs to no organization). Child-only tables (`InvoiceItem`,
+  `EmailLog`, the token tables) inherit it from their parent.
+- **Composite foreign keys** make a cross-tenant row impossible in SQL:
+  `Invoice(clientId, organizationId) → Client(id, organizationId)` and
+  `Transaction(invoiceId, organizationId) → Invoice(id, organizationId)`,
+  `ON UPDATE RESTRICT`. Prisma accepted them; no fallback was needed. The
+  credit-note self-reference stays a plain key: the service reads the
+  original scoped, so a credit note can only ever cite its own organization's
+  invoice. A composite key there is a candidate for later.
+- **Scoping is an explicit first parameter.** Every tenant repository
+  function takes `organizationId` first and puts it in every `WHERE`, and an
+  update or delete by id alone does not exist (`updateMany` with the
+  organization instead of `update`). A wrong organization finds nothing and
+  answers 404, byte-identical to an id that never existed. The deliberate
+  crossings are few and marked: `findInvoiceByIdUnscoped` (Stripe webhook),
+  the nightly overdue job and the email worker (`DELIBERATELY CROSS-TENANT`).
+  `grep -rn "Unscoped\|CROSS-TENANT" src` lists them all. Rejected: a Prisma
+  extension that injects the filter, since it misses `$queryRaw`
+  (`allocateInvoiceNumber`, the dashboard); per-tenant Postgres RLS is the
+  next layer down and stays future hardening.
+- **One invoice number series per organization and year**
+  (`InvoiceNumberSeries @@id([organizationId, year])`,
+  `Invoice @@unique([organizationId, invoiceNumber])`), since bokföringslagen
+  speaks of a business's own series. The migration gives every organization
+  that already issued numbers in a year a counter continuing from the shared
+  one, never below it, so no number can be issued twice. One consequence:
+  an OCR reference is now unique only per organization, so the BGMax import
+  (wave 2) must resolve the organization from the deposit's receiving
+  bankgiro.
+- `AuditInput.organizationId` is a **required** key whose value may be null.
+  The compiler then found all ~25 `record()` call sites, and each one had to
+  decide. Optional would have let a call site forget, filing an event under
+  no organization forever.
+- **A customer buys from many sellers: one login, one customer record per
+  seller** (owner's decision, 2026-10-04). Staff keep exactly one
+  organization. A customer *login* belongs to none (`User.organizationId`
+  NULL, enforced by `CHECK (("role" = 'ADMIN') = ("organizationId" IS NOT
+  NULL))`) and reaches each seller through a `Client` row, unique per
+  organization on email and on login. This amends phase 1: the `org` claim
+  is required on ADMIN tokens and **refused** on CLIENT tokens, and the
+  caller type is a union in which only an admin has an organization, so
+  `toActor()` cannot be called for a customer. Customer reads are scoped by
+  the login's own client ids, across all its sellers. Every invoice carries
+  `seller { id, name }` so the portal can group by it. `GET /clients/me`
+  returns a list.
+- **`POST /clients` answers identically whatever the address already is.**
+  New address: a login plus an invite. A customer of another seller: a
+  record here plus a `CUSTOMER_ADDED` email (never a second invite, which
+  would let this tenant trigger a password change on a login it does not
+  own). A staff login elsewhere: a record here and no portal email, since
+  that login cannot use the customer portal. This is a known limitation.
+  The response stopped carrying the login's id: a cuid begins with its
+  creation time, and an "older than now" id would have said "already
+  existed". Provisioning uses `INSERT … ON CONFLICT DO NOTHING`
+  (`createMany` with `skipDuplicates`), so two sellers adding the same new
+  address at once cannot fail each other.
+- **Stripe** stays one platform account. The checkout session records the
+  organization, and the webhook refuses (and audits as `PAYMENT_UNAPPLIED`)
+  a session whose organization differs from the invoice's. A session
+  without one predates this change and is accepted.
+- The phase-1 placeholder's organisationsnummer is corrected, and the
+  stored format is enforced with `CHECK ("orgNumber" ~ '^[0-9]{6}-[0-9]{4}$')`.
+  **The demo bankgiro `123-4567` stays invalid on purpose** (owner's
+  decision): a wrong check digit means every bank refuses a payment to it, so
+  a visitor reading the public demo PDFs can never pay a stranger.
+- Verified on the demo data: every row count unchanged; 0 invoice/client and
+  0 ledger/invoice organization mismatches; `prisma migrate diff` from the
+  migrated database to the schema is empty. On a scratch database with two
+  organizations sharing one 2026 counter: both continue from it, a year with
+  only deleted drafts stays with the oldest organization, and audit rows land
+  where they belong. The isolation suite was shown to fail when the scoping
+  of `findInvoiceById` or `updateClient` was removed.
+- The backfill `UPDATE`s in this migration are the only updates ever run on
+  `Transaction` and `AuditLog`. They fill in a column that did not exist; no
+  recorded fact changes.
+- **Found by this phase's security review, and fixed:**
+  - *The audit trail leaked what the 201 hid.* `INVITE_SENT` was filed under
+    the admin's organization only for a brand-new address, so the admin's
+    audit view (scoped in phase 3) would have shown "new" versus "already a
+    Fakturly user". The invite concerns the login, which belongs to no
+    organization, so it is now filed under none. A test asserts the
+    organization-visible trail is identical across the cases, and it failed
+    against the old filing.
+  - *Timing.* The staff branch sent no email and answered 100–300 ms faster.
+    Now every branch sends exactly one email; a staff address gets the
+    customer-added email without a portal link. What remains is the invite's
+    token write (milliseconds against an email's hundreds). **Deferred:**
+    moving every provisioning email (the invite, the customer-added email
+    with and without its portal link) onto the BullMQ queue would close the
+    gap completely. The request would then do identical work in every case,
+    at the cost of invites becoming asynchronous. The same move hides a
+    second thing the timing tells: for another seller's customer, whether
+    they ever accepted their invite (a pending login gets a fresh invite and
+    its token write, an activated one the customer-added email).
+  - *Cascades into append-only rows.* Every foreign key to `Organization` is
+    now `ON UPDATE RESTRICT`, not Prisma's default `CASCADE`. An
+    organization's id never changes, and if it ever did, it must not
+    silently rewrite ledger or audit rows.
+- **Phase 2 review:**
+  - *A login that never chose a password is not "existing" in the sense
+    that matters.* A second seller adding a customer whose first invite went
+    unanswered (or expired) used to send "log in with your usual password"
+    to someone who never had one. Now `User.passwordSetAt` records when the
+    owner chose a password: set on redeeming an invite or reset (not by the
+    silent rehash at login), set by the seed for admins and the demo's known
+    customer, and backfilled once. A pending login gets a fresh invite
+    instead; issuing it voids every earlier link. The backfill reads the
+    **audit log** (`PASSWORD_SET`/`PASSWORD_RESET`, else the first
+    `LOGIN_SUCCESS`), not used `PasswordToken` rows. Issuing any new token
+    marks the outstanding ones used *without* redeeming them, so a
+    re-invited or reset-requesting customer who never chose a password
+    would have looked activated. Rehearsed on a scratch database, one user
+    per case.
+  - *Audit backfill, staff only.* The `tenant_scoped_data` backfill files a
+    row under an organization through its acting user only when that user is
+    staff. A customer's own events belong to no organization, exactly as
+    they are written at runtime.
+  - *Every write refuses on its own.* The routes load an invoice through a
+    scoped read before writing, so route tests mostly prove the read. Each
+    scoped write is now also called directly with the wrong organization and
+    must match nothing and change nothing. Removing the organization from
+    `markSent` or `chargeReminderFee` fails those tests.
+- **Round-3 review** (low findings, fixed at the start of phase 3):
+  - *A wrong NULL corrects itself.* A successful login sets
+    `passwordSetAt` if it is still NULL: provisioning stores a random
+    password that is never sent, so a login that knows its password chose
+    it. One conditional write (`WHERE "passwordSetAt" IS NULL`), on the
+    first such login only.
+  - *Repeat reminders and checkout links guard on the status too.*
+    `markReminderSent` and `attachCheckoutSession` now match only an
+    outstanding (SENT/OVERDUE) invoice, and the services act on their
+    result: a reminder for an invoice paid a moment ago answers 422 and
+    sends nothing; a checkout link made as the old one was paid is expired
+    at once, and the payment's id (same column) is no longer overwritten.
+    Both races are forced in tests with `spyOn`.
+  - *A credit note writes before it reads.* The cancelling `updateMany` is
+    now the first statement, so the direct wrong-organization test reaches
+    it (and fails without its `organizationId`), and the fees to waive are
+    read under the row lock the update holds — read before it, a late fee
+    committed in between would have been missed and the ledger would not
+    sum to zero.
+  - *The organisationsnummer is checked, not just shaped:* the validator
+    uses `isValidOrganisationsnummer` (Luhn, third digit ≥ 2) from ADR 57's
+    `lib/personnummer.ts`. The stored form and the database CHECK are
+    unchanged. A sole trader, whose number is a personnummer, cannot be a
+    tenant yet.
+  - *A second seller's invite voids the first seller's link.* Accepted: the
+    newer link sets the password of the same login, which then reaches both
+    sellers. What makes it confusing is that the email does not say who is
+    inviting; phase 4 names the seller in invite emails and adds a
+    "resend invite" for a customer who has not yet chosen a password.
+  - *A migration was edited after it was applied.* `tenant_scoped_data`
+    (the staff-only audit backfill above) was changed in place during the
+    phase 2 review. Allowed only because phase 2 had never left this
+    branch: the one database that had applied it was rebuilt. Once a
+    migration has run anywhere else it is frozen (Prisma checksums it, and
+    production has recorded it), and a fix is a new migration.
+- **A rule for phase 3's audit view:** it must filter on `organizationId`
+  and nothing else — never "rows whose user is one of my staff". An invite's
+  row is filed under no organization but carries the inviting admin's
+  `userId`. Selecting by staff would show it for a brand-new address and not
+  for an existing one, which is exactly the oracle the identical 201 closes.
+- **Known, older than this branch:** the nightly demo wipe deletes every
+  organization's data (a real tenant must never live on a `DEMO_MODE`
+  deployment; a guard is planned with the two-organization demo in phase 6 —
+  *built, see phase 6*).
+  Customers could see their seller's DRAFT invoices; **decided: hidden from
+  the customer portal in phase 3**. A draft was never issued, so it is not
+  yet an invoice to anyone but its seller.
+
+**Phase 3 — scoped aggregates, the audit view, drafts, and a guard:**
+
+- **Every aggregate takes `organizationId` first**, like every other tenant
+  read: the dashboard (including its one raw-SQL query, `sumByMonth`, which
+  an ORM extension would not have seen), the aging, VAT and SIE reports, and
+  the audit-log view. An aggregate names no row, so no "is this row mine?"
+  check ever ran on it; an unscoped `SUM` is every company's money on one
+  admin's screen. The SIE file's `#FNAMN`/`#ORGNR` now name the caller's
+  organization; the PDFs and emails follow in phase 4.
+- **The audit view filters on `organizationId` and nothing else**, as phase
+  2 required. The query-string filters (`action`, `userId`, `resourceId`)
+  only narrow within it, so another organization's ids match nothing — an
+  empty page, not a refusal. Rows filed under no organization (invites,
+  failed logins for unknown addresses, a customer's own actions) are in no
+  admin's view; they are the operator's, in the database. Accepted cost: an
+  admin cannot see in the log that an invite went out. Phase 5's clients
+  page shows "inbjudan ej accepterad" from a boolean instead — **per
+  customer record, not per login** (see phase 4: a per-login flag would tell
+  seller B that an address it just added is another seller's active
+  customer).
+- **Customers never see a DRAFT** (owner's decision). The rule is a `NOT`
+  condition, not `status: { not: 'DRAFT' }`: the portal list spreads the
+  query string's `status` over its scope, and a `status` key there would
+  have replaced the rule — `?status=DRAFT` would have brought the drafts
+  back. A draft answers 404 exactly like an id that never existed.
+- **The isolation suite, part 2**, reads each aggregate as organization B,
+  lets A issue, overdue and get paid for invoices, and reads it again: B's
+  answer must be deep-equal, and A's must have moved (or the test measured
+  nothing). It also checks that every row in B's answer is B's. Each scoping
+  condition was removed in turn — the five dashboard queries, the four
+  report queries, the SIE header, the audit filter, the draft rule both
+  ways, and the forbidden "my organization's rows *or* my staff's" audit
+  filter — and each removal failed at least one test. The first run of that
+  exercise let the unscoped overdue sum through: A's activity had no overdue
+  invoice. It has one now.
+- **A coverage guard.** `registeredRoutes()` moved from the OpenAPI test to
+  `tests/helpers.ts`, and the isolation suite asserts that every registered
+  route is in one of its tables, covered by a named test, or listed with a
+  written reason it holds no tenant data (health, auth on the caller's own
+  session, docs, the deliberately cross-tenant Stripe webhook). A new route
+  fails CI until it has a cross-tenant test or a reason a reviewer can
+  judge. A second test fails on an entry that names no real route.
+- **Found while doing it:** the backend typecheck covers `src/` only, so
+  "the compiler finds every caller" of a changed signature is true for the
+  application, not for the tests. The test callers of the changed services
+  were found with grep. A typechecked test config is worth adding on its
+  own branch.
+- **Security checkpoint** (security-auditor on the phase-3 diff, Snyk being
+  blocked). No cross-tenant read, no draft leak, no injectable SQL. Fixed:
+  - *SIE line injection.* `#FNAMN` now carries the organization's name, and
+    the SIE writer escaped only quotes: a CR/LF in the name could append a
+    balanced, made-up verification that the importer would book. The writer
+    now turns every control character into a space (SIE allows none in a
+    field), and the organization schema refuses them in the name and the
+    address — the same text goes onto invoices and, in phase 4, into email.
+    Only the operator can set a name today; company settings would have
+    made it reachable.
+  - *Two payment links at once.* Both requests read the same stored link,
+    both stored their own, and the loser's link was expired by no one —
+    payable for 24 hours. The attach is now a compare-and-swap on the link
+    that was read; the loser expires its own session and answers 422, and
+    only the winner expires the link it replaced. Older than this branch.
+  - *The guard now covers customer routes.* Each id route says whether a
+    customer's token reaches it, a test checks that claim against the
+    running app (403 vs 404), and every customer route automatically gets
+    the other-seller test and the draft test.
+  - *The credit-note link is a composite key* (migration
+    `credit_note_same_organization`), like every other link between tenant
+    rows. The code never crossed it; now the database refuses it too.
+  - Accepted: the organization is read from the database when a token is
+    issued, not on every request, so a staff member moved between
+    organizations would keep the old one for up to 15 minutes. Nothing
+    moves staff today; the route that does must revoke their sessions.
+- **Round-6 review** (one medium, four low; fixed before phase 4):
+  - *A failed Stripe expiry is no longer silent.* `expireCheckoutSession`
+    reports `expired` / `paid` / `failed` (Stripe expires only an open
+    session, so a refusal is checked against the session's status). A
+    failure writes `PAYMENT_LINK_EXPIRE_FAILED` (resource `CheckoutSession`,
+    the session id, under the organization) and goes to the error log and
+    Sentry, so the link can be expired by hand. If the replaced link was paid
+    in the gap — Stripe says `paid`, or the webhook already marked the
+    invoice — the new link is expired and the request answers 422. Deferred
+    to wave 2 (Payments v2): a BullMQ job that retries a failed expiry.
+  - *The compare-and-swap also compares the amount:* the late fee and
+    reminder fee read at the start are in the WHERE, so a fee committed in
+    between makes the store lose (422, try again) instead of storing a link
+    for less than is owed.
+  - *The guard checks every route for customers,* not only id routes: each
+    table entry carries a required `customer` flag, checked against the app,
+    and every customer route without an id gets a generated test (another
+    seller's business and a draft leave its answer unchanged).
+  - The index under the new composite key (`creditsInvoiceId,
+    organizationId`) goes into phase 4's migration; the applied migration is
+    not edited. Its rollback and lock are in docs/deployment.md.
+  - *A sole trader cannot be a tenant.* An enskild firma's number is the
+    owner's personnummer, and the organisationsnummer check requires a third
+    digit ≥ 2, so it is refused. Allowing it later must follow ADR 58's rules
+    for personnummer (stored keyed-hashed for lookup, never logged or shown).
+
+**Phase 4 — the seller comes from the organization:**
+
+- **`env.COMPANY_*` is gone.** One seller for every tenant was wrong for all
+  but one of them. Removed from `env.ts`, `.env.example` and the docs.
+- **An issued invoice keeps the seller it was issued with.** Seven nullable
+  `seller*` columns on `Invoice` (name, organisationsnummer, VAT number,
+  address, email, bankgiro, F-skatt). `markSent` and `createCreditNote`
+  copy them from the organization inside the issuing transaction — for
+  `markSent` in the same UPDATE as the status. A CHECK
+  (`Invoice_seller_snapshot_when_issued`) makes an issued invoice without a
+  seller impossible; a future code path that forgot the copy fails loudly.
+  - *Why a copy and not "print the organization":* an issued invoice is a
+    legal document. Printing the current details would rewrite last year's
+    invoices the day the company moves — and they were regenerated on every
+    download (ADR 38), so nothing else would preserve them. (Round 7 then
+    archived the documents themselves, below.)
+  - *Why columns, not a table:* exactly one seller per invoice, read with
+    the invoice; a separate table would be a join with no second row.
+  - *A credit note gets the seller as it is when IT is issued,* not the
+    cancelled invoice's: it is a new document of its own date.
+  - *Backfill:* every non-draft invoice from its organization. Before
+    multi-tenancy that was the one placeholder organization, created from
+    `env.ts`'s defaults — what the PDFs printed unless a deployment set
+    `COMPANY_*` (docs/deployment.md says how to check first).
+  - `sellerFor(invoice, organization)` picks: the snapshot once issued, the
+    current organization for a draft (a preview, still editable). An issued
+    invoice without a snapshot THROWS rather than falling back: printing
+    today's details on an old invoice would be a silent forgery.
+- **The PDF:** "Godkänd för F-skatt" only when the seller has it (stated
+  wrongly, it tells the buyer not to withhold tax). The VAT number and the
+  bankgiro block are left out when the seller has none. The terms say the
+  real number of days, counted on the two printed dates. Dates print on
+  Stockholm's calendar, not the server's (Render runs in UTC, so an invoice
+  issued at 00:30 printed the day before).
+- **Emails speak for the seller.** Subject, body and signature name it; the
+  invite says who is inviting (the gap left open in phase 2's review). The
+  name is the invoice's frozen one, so the email and the PDF agree;
+  `Reply-To` is the organization's CURRENT email, because a reply is
+  operational and last year's inbox may be gone. `From` stays `EMAIL_FROM`:
+  a seller's own domain would fail SPF/DKIM. The cross-tenant email worker
+  reads the seller from the invoice's own organization. A password reset
+  concerns the login, which belongs to no seller, and names none.
+- **`GET` / `PATCH /organization`,** ADMIN only, no id in the URL: the
+  organization is the one in the token, so the route cannot be aimed at
+  another tenant. The organisationsnummer is refused with a 400, not
+  dropped silently: a different number is a different company, i.e. a new
+  tenant. A VAT number is checked against the STORED organisationsnummer;
+  `null` removes it, and the bankgiro. Create and update share one rule per
+  field, so a line break refused at creation is refused by a PATCH too.
+  Audited as `ORGANIZATION_UPDATED`, under the organization.
+- **The SIE file is named by organisationsnummer** (`5591234561-2026.se`):
+  an accountant importing several companies can tell them apart. Digits
+  only, never the name — it lands in a `Content-Disposition` header.
+- **`POST /clients/{id}/resend-invite`** — and a change to the plan. The
+  plan said 422 once the login has a password. But seller B can add any
+  address (identical 201) and resend at once: a 422 would tell B that the
+  address is an active customer of another seller, the oracle the identical
+  201 closed. **Owner's decision (2026-12-08): the same 202 always.** A
+  pending login gets a fresh invite (which voids the previous link, as any
+  invite does); an activated one gets "you are a customer of <seller>, log
+  in as usual" again — no token, no password change; a staff login the same
+  without the portal link. Provisioning and resending share one function for
+  that choice, so they cannot drift. Both cases are audited identically,
+  `INVITE_SENT` under no organization; so resends, like invites, are not in
+  the admin's own audit view (accepted). The link goes to the login's own
+  address, never the customer record's. At most 3 per customer record per
+  hour, counted after the ownership check: counted on the bare id, seller B
+  could use up seller A's resends without ever seeing the customer.
+  - *Same leak, later:* phase 5's "inbjudan ej accepterad" marker and its
+    resend button must be decided **per customer record** ("has this person
+    logged in since this seller added them"), never from the login's
+    `passwordSetAt`, which would show B at once that an address it just
+    added was already active elsewhere.
+- The index under the credit note's composite key
+  (`creditsInvoiceId, organizationId`) is in this migration
+  (`20261209090000_invoice_seller_snapshot`), as round 6 asked.
+
+- **Security checkpoint (phase-4 audit: 0 critical, 1 high, 2 medium,
+  4 low), fixed before the phase closed:**
+  - *H1 — the invite's Reply-To could hand a seller a password link.* The
+    invite carries a live set-password link; mail programs quote it in a
+    reply; the Reply-To was the seller's own address. Seller B could add a
+    pending login another seller shares, resend, and wait for "vem är
+    ni?" — with the link quoted. Now the invite has NO Reply-To; the
+    seller's name, organisationsnummer and email are in the text, with
+    "do not forward or reply". Only emails without a credential get a
+    Reply-To.
+  - *M1 — a bankgiro could be switched and switched back with no trace of
+    what changed.* `ORGANIZATION_UPDATED` now records each changed field,
+    from → to, in a new `AuditLog.details` column (shown in the admin's
+    audit view). A change of name, email or bankgiro is emailed to the
+    PREVIOUS company address and every admin — the people who did not make
+    it. Deferred to wave 2: re-authentication (TOTP step-up) for those
+    fields, and a delay before a new bankgiro takes effect.
+  - *M2 — a tenant now edits the name its emails go out under, from our
+    domain.* Every email names the organisationsnummer beside the seller
+    (a name can imitate another company; the number cannot), the name
+    refuses invisible and direction-changing characters (L4: `\p{Cf}`,
+    `\p{Zl}`, `\p{Zp}` as well as `\p{Cc}`), and a seller can make us send
+    at most 200 customer emails a day (POST /clients and resend-invite,
+    counted before anything is created). The owner then decided the name
+    is operator-only altogether (round 7, below).
+  - *L1 — resend makes the timing difference repeatable.* A pending login
+    costs two database writes more than an activated one; resend gives 3
+    samples an hour per record instead of one. Accepted for now: a few
+    milliseconds under an email send's hundreds, and 3/hour. The fix the
+    audit proposes — queue the email and answer before branching — is
+    deferred to when customer emails move to the queue (wave 2).
+  - *L2 — another seller's resends void a pending invite.* As any invite
+    does (phase 2, accepted). With H1 fixed, the voiding link is no longer
+    a way to obtain the new one.
+  - *L3 — `INVITE_SENT` is recorded even when no link was issued.* Kept
+    at the time; the owner changed it in round 7 (`LOGIN_REMINDER_SENT`,
+    below). The row now carries the user agent too.
+  - *Info items done:* a trigger (`invoice_seller_frozen`) makes an issued
+    invoice's seller unchangeable in the database, not only absent from
+    the code's writes; the portal shows the seller's name as the invoice
+    does; the resend counter is a fixed window that refused tries do not
+    extend, its Retry-After is the real remaining time, and it fails closed.
+    *Left:* a seller that removes its VAT number can still issue invoices
+    with VAT (a mervärdesskattelagen question, not a security one — wave 3);
+    the demo seed's back-dating `transaction.updateMany` is phase 6's
+    (*done, see phase 6*).
+
+**Round 7 — review of phase 4 (1 high, 2 medium, 7 low; three owner decisions):**
+
+- **No email a seller can trigger bypasses the limits (high).** Every
+  email a tenant can cause goes out from our verified domain; one way
+  around the caps is one way to get the account suspended for every tenant.
+  - *Change notices:* the one to the PREVIOUS company address carries no
+    text an admin chose — the organisationsnummer, the NAMES of the fields
+    that changed, and what to do. That address was itself picked by an
+    admin; "change the email to a stranger's, change it again" otherwise
+    mails the stranger the admin's words. The values, from → to, go only to
+    the organization's admins. At most 5 notices per organization a day;
+    beyond that the change is still saved and audited, and the skipped
+    notice is logged at error level (and sent to Sentry).
+  - *Reminders:* at most one per invoice per 24 hours, enforced in the
+    WHERE of the write (`reminderSentAt` older than a day), so two clicks
+    at once cannot both send; 429 with the time left. Each reminder counts
+    toward the 200 customer emails a day.
+  - *Invoice emails* were first left uncounted (month-end billing); the
+    round-7 security audit showed why that was wrong, and they now have
+    budgets of their own — below.
+- **The company name is operator-only (owner).** Every email we send for a
+  seller carries it, from our domain; a tenant able to rename itself
+  "Skatteverket" could phish in our name. `PATCH /organization` refuses
+  `name` with a 400, like the organisationsnummer. The operator renames on
+  request with `bun run org:rename --org-number … --name …`, after checking
+  the name is the company's; audited as `ORGANIZATION_CHANGED` (no acting
+  user, details from → to), under the organization, so its admins see it.
+  Names and addresses also refuse the blank-looking fillers that are
+  letters to Unicode but print as nothing (U+115F, U+1160, U+3164, U+FFA0,
+  U+2800).
+- **`LOGIN_REMINDER_SENT` (owner).** A resend to an activated login, which
+  issues no link, is no longer `INVITE_SENT`. `INVITE_SENT` now means
+  exactly "a set-password link went out". Both stay under no organization.
+- **An issued invoice never becomes a draft again** (low): the trigger
+  (now `invoice_issued_frozen`, migration `20261210090000`) refuses
+  `status` going back to `DRAFT`, the way around the seller freeze.
+- **Rate counters are atomic** (low): one Lua script does INCR and sets
+  the expiry when the key has none — a lost EXPIRE can no longer leave a
+  counter that never resets, and an old one heals on its next use.
+- **`PATCH /organization` is strict** (low): an unknown key is a 400, never
+  a 200 for a change that did not happen. The bankgiro's last digit must
+  be a valid Luhn check digit (create and update share the rule). The demo's
+  `123-4567` fails it on purpose — nobody can pay it — so the demo seed
+  writes it past the schema; no PATCH can set it.
+- **A paid old link blocks new ones until the webhook lands** (low). When
+  Stripe reports the replaced link paid, a per-invoice marker (30 minutes)
+  answers every new request 422 "Betalningen registreras – försök igen om
+  en stund." Once the webhook marks the invoice PAID, the precise "already
+  paid" takes over; if the payment later fails, the marker lapses.
+- **The audit's "from" is read under the update's row lock** (low):
+  `SELECT … FOR UPDATE` in the same transaction as the UPDATE, so two
+  concurrent PATCHes audit a chain, not two changes "from" the same value.
+  The notice after the commit never throws (logged, Sentry).
+- **DEMO_MODE: `PATCH /organization` answers 403** (low). The demo's
+  company is shared by every visitor and its PDFs are public: one visitor's
+  real bankgiro on them would take the next visitor's money. Phase 5 shows
+  the settings page read-only in demo mode.
+
+**Round 7 — an issued invoice never changes (owner's decision; migration
+`20261210100000_issued_documents`):**
+
+- **The buyer is frozen too.** `buyerName`, `buyerAddress`, `buyerEmail` on
+  `Invoice`, copied from the customer by `markSent` (in the same UPDATE as
+  the status and the seller) and by `createCreditNote` (the buyer as it is
+  when the credit note is issued). Backfilled for every issued invoice from
+  its customer, joined on the composite key; a CHECK
+  (`Invoice_buyer_snapshot_when_issued`) requires name and email once
+  issued; the freeze trigger covers the three columns. A customer has no
+  organisationsnummer or VAT number in the model yet; when one is added
+  (EU/Peppol, wave 4) it joins the snapshot. `buyerFor` mirrors `sellerFor`:
+  snapshot once issued, the current customer on a draft, a throw — never a
+  fallback — for an issued invoice without one.
+- **The document is archived.** A new table, `IssuedDocument`
+  (organizationId, invoiceId, sha256, pdf `bytea`, createdAt), holds the
+  exact PDF of every issued invoice and credit note. It is rendered once,
+  when the document is issued — after the issuing transaction commits;
+  rendering inside it would hold the invoice row's lock for the length of a
+  render — and every download serves the stored bytes, to admin and
+  customer alike. Drafts render live, as before; ownership and draft rules
+  are unchanged (the archive is reached only after `getInvoiceForCaller`).
+  - *Why bytes and not only snapshots:* the snapshots freeze the data, but
+    the file is also the template, the fonts, the renderer's version and
+    the layout code. A fix to the template a year from now must not change
+    what a customer already holds — and an auditor comparing the
+    customer's copy with ours must find the same file. ADR 38's "render on
+    request" stays for drafts.
+  - *What the archived file shows:* the document **as issued**. Payment,
+    interest, a reminder fee and a later credit note are not part of what
+    the customer received, so the archive is rendered from the invoice with
+    those left out: no "BETALD", no fees, no "KREDITERAD GENOM". This is a
+    visible change — before, a download of a paid invoice said BETALD. The
+    portal and the invoice's JSON show the state; the PDF is the original.
+  - *Tenant table, by the checklist:* `organizationId` NOT NULL; composite
+    FK `(invoiceId, organizationId)` → `Invoice(id, organizationId)`, ON
+    DELETE/UPDATE RESTRICT (an invoice with a stored document cannot be
+    deleted — only drafts are deleted, and they have none); unique
+    `(invoiceId, organizationId)`, one document per invoice; index
+    `(organizationId, createdAt)`; RLS on; deleted first in
+    `wipeEverything` and the tests' cleanup; rows in the isolation suite
+    (scoped read, composite-key refusal).
+  - *Append-only, four ways:* the repository has a read and an insert and
+    nothing else, and a test greps `src/` for any update or delete of the
+    table (Prisma or SQL) — the demo's nightly wipe is the one allowed
+    line; triggers refuse every UPDATE, and every DELETE or TRUNCATE not
+    inside a declared wipe (security audit, below); a CHECK makes the
+    stored hash the database's own `sha256(pdf)`; and a `DOCUMENT_ARCHIVED`
+    audit row keeps that hash outside the archive. On every read the hash
+    is computed again: a mismatch is a 500 and an alert, never a different
+    file served as the original.
+  - *Race-safe:* the insert is ON CONFLICT DO NOTHING and everyone reads
+    back the kept row, so two first downloads at once store one document
+    and serve it to both.
+  - *When archiving at issue fails* (render, database): the send or credit
+    note still succeeds — it is committed, numbered and audited — and the
+    failure is logged and sent to Sentry. The document is then archived on
+    its first download, from the same frozen data.
+  - *Invoices issued before this migration* have no stored document. They
+    are archived on their first download, rendered from their snapshots
+    (seller since `20261209090000`, buyer backfilled here) as issued — the
+    best reconstruction there is; from then on that file is the document.
+  - *The demo seed* dates its credit notes in the past through
+    `issueCreditNote`'s `issuedAt` (a parameter no route passes), instead
+    of re-dating the row after issue, so the archived file and the row
+    carry the same date.
+  - *Size:* about 4.5 kB a document (measured: 4.4 kB on average over the
+    test data). A hundred thousand documents are under 500 MB — no object
+    storage needed at this scale; a move to it later is a copy plus a
+    column, not a redesign.
+
+**Security checkpoint (round-7 audit: 0 critical, 0 high, 1 medium, 4 low,
+4 info), fixed before the round closed** (migration
+`20261210110000_issued_documents_guarded`):
+
+- *M1 — sending an invoice was an uncounted email, opening with text the
+  seller typed.* "Add a stranger as a customer, give it a name that reads
+  like a message, create and send invoices in a loop" mailed the stranger
+  from our domain as fast as the request limit allowed — the flood the
+  reminder gap had just closed, at a higher rate. Now each send is counted
+  BEFORE the invoice is issued, on two budgets of its own: 20 a day per
+  customer (checked first, so a flood at one address cannot use up the
+  seller's day) and 1,000 a day per organization (month-end billing of
+  hundreds of customers fits). Over either: 429, nothing issued. And a
+  customer's name and address follow the company's rule — one readable
+  line (`validators/text.ts`, shared): they open every email and are
+  frozen onto documents. The overdue notice stays uncounted: one per
+  invoice, ever, so bounded by these.
+- *L2 — a spent notice budget silenced the admins too.* After five
+  notified changes in a day, the sixth bankgiro change told no one; a
+  Redis error did the same. Now the admins are always told — their
+  accounts are made by the operator, so they are no one's stranger — and
+  the budget counts only the notice to the previous company address. The
+  two halves fail separately.
+- *L3 — the archive refused UPDATE only.* DELETE then INSERT of a forged
+  file with its own matching hash, or TRUNCATE, went through. Now both are
+  refused unless the transaction declares a wipe (`SET LOCAL
+  fakturly.archive_wipe = 'on'` — the demo's nightly reset and the tests'
+  cleanup); an insert is refused for a draft; and the hash is recorded in
+  the audit log (`DOCUMENT_ARCHIVED`, written by the insert that won).
+  Against someone with the database password the flag is no barrier — the
+  audit row is the record they would also have to rewrite.
+- *L4 — the invisible-character list missed six characters* (U+034F,
+  U+17B4/5, U+180B, U+FE0F, U+E0100). The hand-kept list is replaced by
+  Unicode's `Default_Ignorable_Code_Point` property, plus U+2800.
+- *L5 — an invoice the renderer cannot draw was issued anyway,* with no
+  stored document and a 500 on every download. Reproduced: 40 lines of
+  500 characters crash react-pdf's line table (`unsupported number` in
+  pdfkit's `clipBorderTop`); 30 render. A send now renders the invoice
+  first and refuses with 422 ("dela upp den på flera fakturor") before
+  anything is issued or counted; a draft's preview answers the same 422
+  instead of a 500. *(Round 8 found the real cause — not the line table
+  but the footer's page numbers — and fixed it; see below.)*
+- *Info done:* the daily caps' Retry-After is the time to UTC midnight,
+  when the day's key changes (it was the key's two-day TTL); adding an
+  existing login is audited `LOGIN_REMINDER_SENT`, so the record of what
+  was emailed is complete; the freeze trigger now covers everything an
+  issued document is made of — organization, customer, number, kind,
+  currency, totals, dates, what it credits; in DEMO_MODE every PDF says
+  "DEMO – INTE EN RIKTIG FAKTURA. BETALA INTE.", since line texts and
+  addresses are free text the next visitor downloads.
+- *Left at the time:* `InvoiceItem` rows of an issued invoice were not
+  frozen in the database. Round 8 froze them (below).
+
+**Round 8 — review of round 7 (3 medium, 5 low; one owner decision):**
+
+- **The "40 long lines" crash was the page numbers, not the table.**
+  Reproduced outside the app and narrowed down: 30 lines of 500 characters
+  render, 40 throw (`unsupported number: -8.26e+21` from pdfkit) — and so
+  do 300 lines of 50 characters, which never wrap at all. The trigger is
+  the page count: react-pdf's default engine lays a document out once,
+  then a second time, page by page, if the tree holds any `render` prop,
+  and from the 11th page on that second pass produces garbage coordinates.
+  A `render` returning a constant string crashes the same way; the same
+  template with a static footer renders 200 lines of 500 characters (42
+  pages). `wrap={false}` on the rows only mattered because unsplittable
+  rows reach page 11 sooner. So the review's diagnosis ("rows mishandled at
+  page breaks") was half right, and its fix alone would have moved the
+  limit, not removed it.
+  - **Owner's decision (pop-up, 2026-12-09): drop "Sida X av Y".** The
+    footer repeats the document's kind and number ("Faktura 2026-0007") on
+    every page instead — static text, so a loose page still says where it
+    belongs, and no second pass. Rejected: react-pdf's opt-in
+    `experimentalPagination` engine (renders all of it, page numbers
+    intact, but labelled experimental, and a minor update could change the
+    layout of new documents); stamping page numbers afterwards with
+    pdf-lib (a second library and a re-save of every PDF). Page numbers
+    can return when react-pdf's next major makes the new engine the
+    default.
+  - The layout changes the review asked for are in too, on their own
+    merits: a line under 120 characters stays whole on one page, a longer
+    one may split (kept whole, a 500-character line left up to a third of
+    a page empty); the table head needs room for its first row
+    (`minPresenceAhead`), and the totals stay whole and start where the
+    payment block fits after them.
+  - Pinned: invoices of 40 and of 200 lines of 500 characters (200 is the
+    validator's maximum) are previewed, sent, archived and served, and every
+    page names the document; a test greps the template for any `render`
+    prop, which is what brings the crash back. The printability check stays
+    as a last-resort guard (its test now forces a renderer failure).
+- **A failed lazy archive is a Swedish 500, not a bare one.** An issued
+  document with no archived copy (archiving at issue failed, or it predates
+  the archive) that cannot be rendered on download answers 500
+  `DOCUMENT_UNAVAILABLE`, "Fakturans PDF kan inte visas just nu. Felet har
+  rapporterats till Fakturly – försök igen senare." Not a 422: nothing the
+  caller can edit fixes an issued document. The renderer's error goes to
+  the log and Sentry, never into the response. Every other failure on that
+  path (a hash that no longer matches, the database) stays the generic 500.
+- **Every archived document has its witness.** `DOCUMENT_ARCHIVED` holds
+  the hash outside the archive, and the audit write never fails a request
+  (by design), so it could go missing. Now every download of an issued
+  document checks for it (one read on a new index, `AuditLog(resourceId,
+  action)`) and writes it if absent — **after** the bytes are verified
+  against their hash, so a tampered file never gets a witness. Exactly one
+  row, however many downloads race: the check and the insert run under a
+  transaction-scoped advisory lock (`createAuditEntryOnce`), in a
+  transaction of their own, never the business one. A witness missing on a
+  document stored more than a minute ago is also reported (error log,
+  Sentry): either the write failed then, or the row was removed. Younger
+  than that, it is the call that stored the document, about to write it.
+  *Accepted:* a witness written late records the hash of what is stored
+  NOW. Someone able to delete audit rows and swap a document with its own
+  matching hash could get the forgery witnessed by the next download — but
+  they could as well have inserted the witness themselves; the defence
+  against them is the database's access control, not this row. The row's
+  `createdAt` against the document's shows that it was late.
+- **The lines of an issued invoice are frozen in the database** (migration
+  `20261211090000_invoice_items_frozen`). UPDATE and DELETE of a line whose
+  invoice is not a DRAFT are refused, as is moving a draft's line onto an
+  issued invoice, and TRUNCATE always — unless the transaction declares a
+  wipe with the archive's flag (`fakturly.archive_wipe`: the demo's nightly
+  reset, the tests' cleanup). INSERT stays allowed: `createCreditNote`
+  issues the credit note together with its lines, in one transaction; what
+  an issued invoice charges is frozen anyway (totals in
+  `invoice_issued_frozen`, the document in the archive). A line whose
+  invoice is already gone passes — that is a draft's delete cascading; an
+  issued invoice is held by its ledger rows and its archived document
+  (ON DELETE RESTRICT).
+- **One admin's failed change notice silences no one else.** Each admin's
+  notice has its own `try`; every admin address is known before the first
+  send, so a failed send to an admin still keeps that address from getting
+  the stranger's version. Before, a mail error on the first admin skipped
+  the others and the previous address.
+- **Accepted, and recorded:**
+  - *Send budgets are spent before the work.* The daily caps are counted
+    before an invoice is issued or an email built, so a send that then
+    fails has cost one unit of the day's budget. Counting after would let
+    a burst of concurrent requests all pass the check before any of them
+    is counted.
+  - *The previous-address notice can reach an address an admin chose*, at
+    most 5 times a day per organization, with no text an admin typed (only
+    the organisationsnummer, the names of the changed fields and what to
+    do). Telling the old address is the point of the notice; the budget
+    and the fixed text are what keep it from being a way to mail strangers.
+  - *The archive is written right after the issuing commit*, not inside
+    it (a render would hold the invoice row's lock). A crash between the
+    two leaves an issued invoice with no stored document; the first
+    download archives it from the same frozen data, and the witness check
+    above covers the audit row.
+
+**Phase 5 — the frontend (built 2026-12-10):**
+
+- **"Företagsinställningar"** (`/settings`, admin only). Name and
+  organisationsnummer are shown, not edited ("Kontakta Fakturly för att
+  ändra företagsnamnet"). The form sends only the fields the admin changed —
+  a PATCH, not a PUT — so an unchanged bankgiro never sets off the change
+  notice; an emptied VAT number or bankgiro goes as `null`. The API's
+  Swedish messages are shown as they come: a field's under that field
+  (the bankgiro's check digit), anything else whole (403, 429, an unknown
+  field). The page does not validate on its own — one rule, the API's.
+- **Read-only in the demo**, from the same signal the login page already
+  uses: `GET /demo` exists only under DEMO_MODE. While that answer is
+  pending the form is disabled too; if the look-up fails outright the form
+  stays editable and the API's 403 is the guard. No new flag to keep in
+  sync. The sidebar's "Demodata. Återställs varje natt" is now shown only
+  in the demo — with real tenants, a real admin must never read that.
+- **The organization's name in the sidebar**, from `GET /organization`,
+  one cached query shared with the settings page and the new-invoice form
+  (a save updates all three).
+- **"Inbjudan ej accepterad" and "Skicka inbjudan igen"**, per customer
+  record, as phase 4 required. New column `Client.firstSignInAt` (migration
+  `20261211110000_client_first_sign_in`): `login()` sets it on every
+  record of that login that has none yet. A record a seller adds later
+  starts empty whatever the login has done before, so seller B sees "ej
+  accepterad" for another seller's active customer exactly as for an
+  address nobody has used. *(Corrected in round 9: that hides the login's
+  HISTORY, not its later activity. The next sign-in, for whichever seller,
+  sets the date on B's record too, so B's marker clears even if the person
+  never used B's portal. An accepted risk; see round 9 below.)* Admins get a
+  boolean `inviteAccepted`, not the
+  date; it is absent from the 201, from a customer's own view and from
+  `/clients/me`. Backfilled from the audit log (the first `LOGIN_SUCCESS`
+  at or after the record was created). The demo's showcase customer is
+  seeded as signed in.
+  - *Decided:* a **sign-in** counts, a token refresh does not — the marker
+    says "has signed in since this seller added them". Someone with a
+    30-day session who never signs in again keeps the marker; the resend
+    then sends "log in as usual", which is harmless. Counting refreshes
+    would put a write on every refresh and flip B's marker within minutes
+    for a person already active elsewhere — a clearer signal of the very
+    thing the per-record rule hides.
+  - *Never fails a login:* a failed marker write is logged and sent to
+    Sentry; the person has proved who they are, and the next sign-in sets
+    it.
+- **The status beside every invoice PDF.** The archived PDF shows the
+  invoice as it was sent — no "Betald", no fees, no credit note. Next to
+  the PDF button (one page, both roles) the current status is written out:
+  "Betald 2026-11-20", "Krediterad (2026-0009) – inget att betala", "Att
+  betala 1 250,00 SEK senast …", "Förfallen – att betala nu 1 322,00 SEK"
+  with a warning when interest or fees were added after sending. The
+  button's `aria-describedby` points at it, so a screen reader hears the
+  status before the file opens. Amounts are the API's formatted strings;
+  the frontend does no money arithmetic.
+- **The new-invoice form's default due date** is today plus the company's
+  payment terms (30 until they load), in the admin's own time zone — the
+  old default used UTC and came out a day short between midnight and
+  01:00/02:00 Swedish time. A date the admin picks stays theirs.
+  *(Round 9: Stockholm's calendar, not the admin's zone — below.)*
+
+**Round 9 — review of phase 5 (2 medium, 5 low; one owner decision):**
+
+- **The settings form could undo another admin's change (medium).** It
+  kept its draft from mount but diffed it against the LIVE organization
+  query. After a refetch (a reconnect, another page mounting the query
+  after its five-minute staleTime) every field someone else had changed
+  differed from the draft, so the PATCH wrote the old value back, and the
+  change notices announced a "change" nobody made. Now the form diffs
+  against a **baseline**: the organization as it was when the form was
+  filled, taken at mount and again from each save's response. The live
+  query is only compared with it, through the same `changesBetween` rule,
+  to show "Uppgifterna har ändrats sedan du öppnade sidan – ladda om sidan
+  för att se dem". The form does not swap values under the admin's cursor.
+  A save sends only this admin's edits, and its response (the whole row)
+  becomes the new baseline, so the other admin's change then shows. Fields,
+  not `updatedAt`, decide "changed": a change made and undone, or an
+  operator's rename (the name is shown live, outside the form), leaves
+  nothing stale in it. *Left as it is:* two admins editing the SAME field
+  still means the last save wins. Refusing a stale save would need the
+  baseline's `updatedAt` sent as a precondition (`If-Match`, 412), a
+  change to the API; not needed for a form that a company's one or two
+  admins use.
+- **The cross-seller signal of `firstSignInAt` is an accepted risk (medium;
+  owner, 2026-12-10).** `login()` marks every customer record of the login,
+  so seller B's "inbjudan ej accepterad" clears when the person signs in for
+  seller A. B then learns that the address has a Fakturly login that was
+  used after the moment B added it. The behaviour is kept: the alternative,
+  marking only the seller whose portal was used, needs a "which seller" on
+  sign-in that the login flow does not have, and a customer sees every
+  seller in one portal. Why it is accepted:
+  - *Weak:* one bit, "used after T". It says nothing about which seller,
+    how often, or what was bought. B's own "you are now a customer of B"
+    email reached the person, who may well have signed in because of it.
+  - *One-shot:* no route deletes a customer, and the same address cannot
+    be added twice to one organization (unique per organization: a 409,
+    and no new record). B cannot re-arm the marker to watch the address
+    over time.
+  - *Revisit* if a "delete customer" route is ever added. Delete and re-add
+    would turn the one bit into a repeatable "was this address active
+    since yesterday?".
+- **The default due date is on Stockholm's calendar** (low), not the
+  browser's: the invoice is Swedish, and the PDF already prints its dates
+  in Stockholm time. Two steps: today's date in Stockholm
+  (`toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })`), then
+  whole days added in UTC, which has no daylight-saving jumps. The tests
+  use fixed instants (`2026-12-09T23:30:00Z` is already the 10th in
+  Stockholm) and run each one with the process's `TZ` set to UTC, Los
+  Angeles, Kiritimati (UTC+14) and Stockholm. Otherwise a version that
+  forgot the zone would still pass on a machine that happens to be in
+  Sweden, like this one.
+- **A 500-character word with no spaces is broken, not clipped** (low).
+  Added as one of the 200 lines in the render-and-send test. react-pdf
+  hyphenates it at the column edge, so each broken line ends in a "-" that
+  was not typed, and draws all 500 characters in order over about a dozen
+  lines. Nothing is cut off. Worth knowing for a reference typed as one
+  long string: the printed hyphens are layout, not part of it.
+- **Found while doing it — the tests' PDF reader skipped pages.** The
+  footer check ("every page names its document") failed about one run in
+  ten: 8 of 9 pages. One page's text was missing entirely. `pdfText` cut
+  each stream at the next `\r?\nendstream`, so a compressed stream whose
+  last byte happened to be 0x0D lost that byte. Inflating then failed, and
+  the page was skipped without a word. Which byte comes last depends on the
+  content, here the test organization's random organisationsnummer. The
+  reader now reads each stream by its dictionary's `/Length`, and a test
+  builds a stream that ends in 0x0D (it failed before the fix). The
+  application was never affected; only the tests' reading of its PDFs.
+- **The freeze triggers rely on RLS not applying to the app** (low). They
+  are SECURITY INVOKER, so a look-up inside them runs as the app's role.
+  Two of them read `"Invoice"`, with opposite failure modes. If RLS ever hid
+  invoices from that role, `invoice_item_frozen`'s `EXISTS` would find no
+  issued invoice and **allow** every line change (fails open), and
+  `issued_document_of_issued_invoice`'s `NOT EXISTS` would refuse every
+  archive (fails closed). `invoice_issued_frozen`, which the review also
+  named, reads no other row: it compares the row's own OLD and NEW, which
+  RLS does not filter. Today the app's role bypasses RLS (`postgres` with
+  BYPASSRLS on Supabase, the table owner elsewhere; ADR 54). Two changes
+  would break that: `FORCE ROW LEVEL SECURITY`, which binds even the
+  owner, or the per-tenant RLS this ADR keeps as future hardening. A test
+  now asks Postgres directly: `row_security_active('"Invoice"')` must be
+  false for the app's role. In a scratch transaction it was shown to be
+  true for a role without the bypass, which then saw 0 of 22 invoices.
+  Anyone adding per-tenant RLS must make these triggers SECURITY DEFINER,
+  owned by a role that bypasses it, and keep `SET search_path = ''`.
+- **The sign-in marker cannot stall a login indefinitely** (low).
+  `markSignedIn` is awaited inside `login()`. It is one UPDATE through the
+  app's pool, so Postgres's `statement_timeout` of 15 s (ADR 51) cancels it,
+  including time spent waiting for a row lock. Getting a pooled connection
+  is bounded separately, at 5 s. The catch around it turns a timeout into a
+  logged miss, not a failed login. No new timeout was needed. A test now
+  asks the app's own client for `SHOW statement_timeout` (`15s`), so a pool
+  built without the setting fails CI.
+
+**Phase 6 — two demo companies, the wipe guard, and a ledger born with its dates:**
+
+- **Two companies.** Fakturly Demo AB (eight months of history, every kind
+  of outcome) and Bergström Konsult AB (`559214-8067`, a shorter story; its
+  bankgiro `765-4321` fails the check digit on purpose, like the first
+  company's, so no demo PDF shows a payable account). `seedOrganization(…)`
+  builds one company — itself, its admin, its customers, its story — and
+  runs for each. Each has its own series from 0001. Nordström Bygg AB buys
+  from both: one login, a customer record with each seller. A third demo
+  login, the second company's admin, shows the point of the whole ADR — two
+  admins, each seeing only their own company. The demo buttons name the
+  company (`Som administratör – Bergström Konsult AB`): two buttons both
+  called "Som administratör" could not be told apart, by a visitor or a
+  screen reader. The customer portal gained a "Från" column for the same
+  reason the numbers needed it: both series start at 0001.
+- **The overdue job decides the order.** `runOverdueCheck` is deliberately
+  cross-tenant. The first company's story runs it on past dates (interest
+  before a reminder; late payments), so that company is seeded first, while
+  the second does not yet exist, and the second's story never runs it in
+  the past. The seed checks that before it deletes anything (an empty demo
+  at 03:00 is worse than an error). One final `runOverdueCheck(now)` after
+  both companies. *Rejected:* an organization parameter on the job, used by
+  the seed alone — a cross-tenant job with a tenant filter only a demo needs.
+- **The ledger is born with its dates.** The seed used to create ledger rows
+  dated today and move them with `transaction.updateMany` (five places).
+  Now the functions that write ledger rows take the moment as a parameter
+  that defaults to now and that no route passes: `markSent`/`sendInvoice`
+  (`sentAt`), `markPaid` (`paidAt`), `createCreditNote` (`issuedAt`, on the
+  credit note and its three rows), `chargeReminderFee` (its `sentAt`), and
+  the overdue job (its `now`). The seed passes the story's date. A plain
+  `Date` parameter, like `issueCreditNote`'s and the overdue job's: an
+  injected clock object would be more machinery for one caller. A grep test
+  (`tests/unit/append-only.test.ts`) fails if `src/` holds any update,
+  upsert or delete of `Transaction` or `AuditLog`, through Prisma or raw
+  SQL; the only lines allowed are the demo wipe's two deletes, and a second
+  test proves each pattern bites. *Changed on the way:* the interest the
+  final run accrues is dated today, when the job computed it (its text
+  names the days late), not back-dated to the day after the due date. That
+  is what a system switched on today would show, and the SIE export books
+  interest on that date.
+- **The wipe guard.** *(Round 10: now on by default everywhere, with an
+  opt-out outside production only — see below.)* In production (and when a
+  test asks), the wipe first
+  locks `"Organization"` in EXCLUSIVE mode, counts organizations whose
+  orgNumber is not one the demo seeds, and refuses, deleting nothing, if
+  there is one. The lock closes the gap between that check and the delete:
+  reads go on, but an `org:create` waits until the wipe commits. The error
+  gives a count, never the numbers: an organisationsnummer can be a sole
+  trader's personnummer. Off outside production, so a developer can reset a
+  database that has test companies in it *(round 10: no longer — that
+  default is what let a local `seed:demo` wipe a shared database)*. *Limit:* the guard trusts the
+  orgNumber; a real tenant must still never live on a `DEMO_MODE`
+  deployment. To run the check inside the wipe, the wipe is now an
+  interactive transaction (60 s timeout) instead of an array of queries; it
+  still declares itself with `SET LOCAL fakturly.archive_wipe`, and a test
+  shows the permission ends with it (after a reseed, deleting an archived
+  document or editing an issued line is refused again).
+- **A miscount fixed:** the summary's `overdue` counted only invoices the
+  final run newly marked, so the reminded invoice (overdue since the
+  reminder) was missing. It is now counted from the table, per company.
+- `demo-seed.test.ts` checks per company: its series, counts and seller on
+  every archived PDF; every ledger row dated by what it records; no
+  past-dated run in the second company; the guard refusing a stranger and
+  letting the demo through; idempotency.
+
+**Round 10 — review of phase 6 (1 medium, 6 low; owner decisions 2026-12-17:
+keep the "Från" column, the final run's interest dated today, the overdue
+count):**
+
+- **The wipe guard is the default everywhere (medium).** It was on in
+  production only, and `NODE_ENV` defaults to development: a
+  `bun run seed:demo` pointed at a shared or real database (it has been run
+  against Supabase before) wiped every company without a word. Now the wipe
+  refuses any organization the demo did not seed, in every environment,
+  unless told otherwise — and only outside production can it be:
+  `ALLOW_WIPE_UNKNOWN_ORGS=1` (a developer's database of test companies) or
+  the option `allowUnknownOrganizations` (the demo-seed test, on a database
+  other test files share). `env.ts` refuses to start in production with the
+  flag set, and the rule itself ignores both there. The rules live in
+  `src/demo/guard.ts`, with no imports, so `org:create` and a unit test read
+  them without loading the seed. Tested: `resetDemoData(now)` with no
+  options refuses a stranger; the reviewer's mutant (the old default) fails
+  two tests.
+- **The lock is tested (low).** A second connection holds a company's
+  INSERT open; the wipe starts; the test asks `pg_stat_activity` whether
+  the wipe is waiting on a lock with `LOCK TABLE "Organization"` — which
+  only the lock makes it do. Then the insert commits, and the waiting wipe
+  counts the company and refuses. The race itself (a commit in the
+  milliseconds between count and delete) is not hit on purpose: the test
+  proves the wipe cannot be in that gap at all. Without the lock the wipe
+  never waits, so the reviewer's mutant now fails.
+- **Accepted: the lock can end in a deadlock error.** A request that holds
+  a row lock the wipe will need, and then waits for `"Organization"` (any
+  insert whose foreign key points at an organization does), deadlocks with
+  the wipe; PostgreSQL ends one of them with an error. Either way the
+  failure is loud — a 500 for one request, or a failed 03:00 reset that
+  runs again the next night — and it needs a request in the very second of
+  the reset.
+- **`org:create` refuses the demo's numbers (low)**, after the schema has
+  normalised them: an organization the operator creates is real, and with
+  a demo number it would count as demo and be wiped. Found on the way:
+  `org:create` and `org:rename` never exited — the organization service
+  opens Redis at import and only Prisma was closed. Both now close both.
+- **The append-only scan reads whole files (low)**, in `src/` and
+  `prisma/*.ts`, so a call or SQL split over lines is caught. Comments are
+  blanked at the places the TypeScript parser says are comments — a regex
+  cannot tell `//` in a comment from `//` in a URL. *Rejected:* the
+  compiler's printer with `removeComments`, which re-quotes strings: `'…
+  "Transaction"'` came out as `"… \"Transaction\""` and the SQL pattern
+  silently stopped matching — the self-check caught it.
+- **Settings (low):** tests that a failed save keeps both the baseline and
+  the draft (the retry sends the same change), and that the stale note
+  clears when the live data returns to the baseline.
+- **Due-date tests (low):** each zone switch is now proved (the offset of a
+  fixed instant must be the zone's) — and it does take effect in Vitest's
+  worker. The proof exposed a subtler gap: the function's formatter is
+  built once, at module load, so switching zones afterwards was too late,
+  and a mutant without `timeZone` survived on a machine in Stockholm. Each
+  zone now loads the module afresh, as a browser there would. The date is
+  read with `formatToParts`, by part type, not by splitting sv-SE's text.
+- **Checked, not a problem:** the live demo's data sits in the placeholder
+  organization from phase 1, which `tenant_scoped_data` renumbered to
+  `559123-4561` — the demo's own — so the guard lets the nightly reset
+  through after the deploy. The other side of it: a real deployment
+  migrated from before tenancy carries that number too, so the guard would
+  take it for the demo, and its invoices print it. `docs/deployment.md` now
+  says to set the real number before deploying.
+
+**Ready to deploy as one release:** phases 1–6 are done. The tenancy
+migrations and the deployment steps are in `docs/deployment.md`. No deploy
+happened between phases.
+
+**Checklist for every future tenant table** (each one, every time):
+`organizationId` NOT NULL · composite foreign key to its tenant parent ·
+index leading with `organizationId` · RLS line in the migration (ADR 54;
+the app's role must stay outside it — the freeze triggers' look-ups into
+`"Invoice"` assume so, see round 9) ·
+`cleanupOrganizations` (tests) and `wipeEverything` (demo) updated · a row in
+the cross-tenant isolation suite.
 
 ---
 

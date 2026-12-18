@@ -34,7 +34,7 @@ export default async function clientRoutes(app: FastifyInstance) {
   )
 
   /**
-   * GET /clients/me — the caller's own record.
+   * GET /clients/me — the caller's own records, one per seller.
    *
    * Declared BEFORE /clients/:id. Fastify's router is not order-dependent for
    * static versus parametric segments — a static segment always wins — but
@@ -47,7 +47,7 @@ export default async function clientRoutes(app: FastifyInstance) {
   app.get(
     '/clients/me',
     { onRequest: [authenticate] },
-    clientsController.getOwnClient
+    clientsController.getOwnClients
   )
 
   /**
@@ -75,5 +75,18 @@ export default async function clientRoutes(app: FastifyInstance) {
     '/clients/:id',
     { onRequest: [authenticate, authorize('ADMIN')] },
     clientsController.updateClient
+  )
+
+  /**
+   * POST /clients/:id/resend-invite — admin only. "It went to spam."
+   *
+   * 202 whatever the customer's login is: a pending one gets a fresh invite,
+   * an activated one "log in as usual" again. A different answer would tell
+   * this seller whether the address is another seller's active customer.
+   */
+  app.post(
+    '/clients/:id/resend-invite',
+    { onRequest: [authenticate, authorize('ADMIN')] },
+    clientsController.resendInvite
   )
 }

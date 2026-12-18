@@ -76,22 +76,10 @@ const envSchema = z.object({
    */
   RESET_TOKEN_HOURS: z.coerce.number().int().positive().default(2),
 
-  // ── Seller details, printed on every invoice PDF ─────────────
-  //
-  // Swedish law (mervärdesskattelagen 17 kap.) lists what an invoice must
-  // state, and most of it is about the SELLER: name, address, organisation
-  // number, VAT registration number. Configuration rather than constants,
-  // because the same code serves the demo company and a real one.
-  //
-  // The defaults are a fictional company so the demo and local development
-  // produce a complete, legal-looking document without any setup.
-  COMPANY_NAME: z.string().min(1).default('Fakturly Demo AB'),
-  COMPANY_ADDRESS: z.string().min(1).default('Sveavägen 1, 111 57 Stockholm'),
-  COMPANY_ORG_NUMBER: z.string().min(1).default('559123-4567'),
-  // Swedish VAT numbers are SE + the ten organisation-number digits + 01.
-  COMPANY_VAT_NUMBER: z.string().min(1).default('SE559123456701'),
-  COMPANY_EMAIL: z.string().min(1).default('faktura@fakturly.se'),
-  COMPANY_BANKGIRO: z.string().min(1).default('123-4567'),
+  // The seller printed on invoices is NOT configuration any more: each
+  // organization has its own (Organization row, frozen per invoice in
+  // Invoice.seller*). The old COMPANY_* variables were removed in ADR 56
+  // phase 4; one value for every tenant was wrong for all but one of them.
 
   /**
    * Whether the frontend and the API live on different sites.
@@ -143,6 +131,18 @@ const envSchema = z.object({
   DEMO_MODE: z
     .string()
     .optional()
+    .transform((value) => value === 'true' || value === '1'),
+
+  /**
+   * Lets the demo wipe delete organizations the demo did not seed: a
+   * developer's database full of test companies. Off unless set, so a
+   * `bun run seed:demo` pointed at a shared or real database refuses
+   * instead (ADR 56, round 10). Refused at startup in production, below:
+   * there, nothing may switch the refusal off.
+   */
+  ALLOW_WIPE_UNKNOWN_ORGS: z
+    .string()
+    .optional()
     .transform((value) => value === 'true' || value === '1')
 })
 
@@ -182,6 +182,16 @@ const envSchemaWithProductionRules = envSchema.superRefine((value, ctx) => {
   }
 
   if (value.NODE_ENV !== 'production') return
+
+  // The demo wipe's one opt-out. In production a real company may share
+  // the database (it must not, but the guard exists for when it does).
+  if (value.ALLOW_WIPE_UNKNOWN_ORGS) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['ALLOW_WIPE_UNKNOWN_ORGS'],
+      message: 'ALLOW_WIPE_UNKNOWN_ORGS får aldrig sättas i produktion — demots rensning måste kunna vägra'
+    })
+  }
 
   // In production the frontend is a real, public https origin. The default
   // (localhost) or plain http here means the variable was forgotten, and

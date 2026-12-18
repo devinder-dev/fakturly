@@ -41,4 +41,19 @@ describe('row level security', () => {
     `
     expect(role?.bypasses).toBe(true)
   })
+
+  test('…and on "Invoice" in particular, which the freeze triggers look up', async () => {
+    // invoice_item_frozen asks EXISTS (an issued invoice with this id?) and
+    // issued_document_of_issued_invoice asks NOT EXISTS. Both are SECURITY
+    // INVOKER: the query runs as the app's role. Were RLS ever applied to
+    // that role on "Invoice" — `FORCE ROW LEVEL SECURITY`, which binds even
+    // the owner, or a future per-tenant policy — the first would see no
+    // invoice and let every issued invoice's lines change (fails OPEN); the
+    // second would refuse every archive (fails closed). row_security_active
+    // is Postgres's own answer to "would RLS filter MY reads of this table".
+    const [row] = await prisma.$queryRaw<Array<{ active: boolean }>>`
+      SELECT row_security_active('public."Invoice"') AS active
+    `
+    expect(row?.active).toBe(false)
+  })
 })

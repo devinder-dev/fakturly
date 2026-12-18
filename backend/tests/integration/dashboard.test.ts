@@ -9,10 +9,13 @@ import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
   createTestUser,
+  createTestOrganization,
+  clientUserId,
   loginAs,
   authed,
   clearRateLimits,
   cleanupUsers,
+  cleanupOrganizations,
   uniqueSuffix,
   testPasswordHash,
   prisma
@@ -23,6 +26,7 @@ import * as invoiceRepository from '../../src/repositories/invoice.repository.ts
 import { topClientsByOutstanding } from '../../src/repositories/dashboard.repository.ts'
 
 let app: FastifyInstance
+let organizationId: string
 const suffix = uniqueSuffix()
 const ADMIN_EMAIL = `dash-admin-${suffix}@fakturly.se`
 const CLIENT_EMAIL = `dash-kund-${suffix}@kund.se`
@@ -38,7 +42,8 @@ type Snapshot = Awaited<ReturnType<typeof getAdminDashboard>>
 
 beforeAll(async () => {
   app = await buildTestApp()
-  userIds.push((await createTestUser(ADMIN_EMAIL, 'ADMIN')).id)
+  organizationId = (await createTestOrganization()).id
+  userIds.push((await createTestUser(organizationId, ADMIN_EMAIL, 'ADMIN')).id)
   adminToken = (await loginAs(app, ADMIN_EMAIL, '198.51.100.120')).accessToken
 
   const created = await asAdmin()('POST', '/clients', {
@@ -46,10 +51,10 @@ beforeAll(async () => {
     name: `Dashboard AB ${suffix}`
   })
   clientId = created.json().client.id
-  userIds.push(created.json().client.userId)
+  userIds.push((await clientUserId(created.json().client.id)))
 
   await prisma.user.update({
-    where: { id: created.json().client.userId },
+    where: { id: (await clientUserId(created.json().client.id)) },
     data: { password: await testPasswordHash() }
   })
   clientToken = (await loginAs(app, CLIENT_EMAIL, '198.51.100.121')).accessToken
@@ -57,6 +62,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await cleanupUsers(userIds)
+  await cleanupOrganizations([organizationId])
   await clearRateLimits()
 })
 
@@ -100,13 +106,13 @@ describe('the figures move with the ledger', () => {
   let before: Snapshot
 
   beforeAll(async () => {
-    before = await getAdminDashboard()
+    before = await getAdminDashboard(organizationId)
   })
 
   test('🔑 sending an invoice raises outstanding and this month\'s invoiced', async () => {
     const invoice = await issue(100_000) // 800,00 net -> 1 000,00 gross
 
-    const after = await getAdminDashboard()
+    const after = await getAdminDashboard(organizationId)
 
     expect(after.outstanding.amountOre - before.outstanding.amountOre).toBe(invoice.grossTotalOre)
     expect(after.outstanding.count - before.outstanding.count).toBe(1)
@@ -116,7 +122,7 @@ describe('the figures move with the ledger', () => {
   })
 
   test('a DRAFT counts for nothing — it is not a financial event', async () => {
-    const snapshot = await getAdminDashboard()
+    const snapshot = await getAdminDashboard(organizationId)
 
     await asAdmin()('POST', '/invoices', {
       clientId,
@@ -124,22 +130,22 @@ describe('the figures move with the ledger', () => {
       items: [{ description: 'Utkast', quantity: 1, unitPriceOre: 999_999, vatRate: VatRate.STANDARD }]
     })
 
-    const after = await getAdminDashboard()
+    const after = await getAdminDashboard(organizationId)
     expect(after.outstanding.amountOre).toBe(snapshot.outstanding.amountOre)
     expect(after.thisMonth.invoicedOre).toBe(snapshot.thisMonth.invoicedOre)
   })
 
   test('a payment moves the amount from outstanding to received', async () => {
     const invoice = await issue(50_000)
-    const mid = await getAdminDashboard()
+    const mid = await getAdminDashboard(organizationId)
 
-    const paid = await invoiceRepository.markPaid(invoice.id, {
+    const paid = await invoiceRepository.markPaid(organizationId, invoice.id, {
       stripePaymentId: `pi_dash_${suffix}`,
       amountOre: invoice.grossTotalOre
     })
     expect(paid).not.toBeNull()
 
-    const after = await getAdminDashboard()
+    const after = await getAdminDashboard(organizationId)
     expect(mid.outstanding.amountOre - after.outstanding.amountOre).toBe(invoice.grossTotalOre)
     expect(after.thisMonth.receivedOre - mid.thisMonth.receivedOre).toBe(invoice.grossTotalOre)
     // The figure comes from the PAYMENT_RECEIVED ledger row, not from
@@ -147,10 +153,10 @@ describe('the figures move with the ledger', () => {
   })
 
   test('top debtors are ranked by what they owe, with names attached', async () => {
-    // The shared database holds other suites' clients and the demo data, so
-    // this client is not guaranteed a place in the top five. Ask the
-    // repository for a long list and check the ranking rule instead.
-    const ranked = await topClientsByOutstanding(1_000)
+    // Scoped to this file's own organization since ADR 56, so other suites'
+    // clients and the demo data are no longer in the list. The long list and
+    // the ranking check still say more than a top five would.
+    const ranked = await topClientsByOutstanding(organizationId, 1_000)
     const mine = ranked.find((c) => c.clientId === clientId)
 
     expect(mine).toBeDefined()
@@ -161,14 +167,14 @@ describe('the figures move with the ledger', () => {
       expect(ranked[i - 1]!.outstandingOre).toBeGreaterThanOrEqual(ranked[i]!.outstandingOre)
     }
 
-    const dashboard = await getAdminDashboard()
+    const dashboard = await getAdminDashboard(organizationId)
     expect(dashboard.topClients.length).toBeLessThanOrEqual(5)
   })
 })
 
 describe('months', () => {
   test('are exactly twelve, oldest first, ending with the current month', async () => {
-    const dashboard = await getAdminDashboard(new Date('2026-09-04T10:00:00Z'))
+    const dashboard = await getAdminDashboard(organizationId, new Date('2026-09-04T10:00:00Z'))
     const keys = dashboard.months.map((m) => m.month)
 
     expect(keys).toHaveLength(12)
@@ -179,7 +185,7 @@ describe('months', () => {
 
   test('a month with no activity is present as zero, not missing', async () => {
     // Far in the future: every bucket is empty, and all twelve still exist.
-    const dashboard = await getAdminDashboard(new Date('2090-06-15T10:00:00Z'))
+    const dashboard = await getAdminDashboard(organizationId, new Date('2090-06-15T10:00:00Z'))
     expect(dashboard.months).toHaveLength(12)
     expect(dashboard.months.every((m) => m.invoicedOre === 0 && m.receivedOre === 0)).toBe(true)
     // Without zero-filling, the bars on the chart would silently shift and
@@ -188,7 +194,7 @@ describe('months', () => {
 
   test('🔑 the month boundary is Stockholm time, not UTC', async () => {
     // 23:30 UTC on 31 August is 01:30 on 1 September in Stockholm.
-    const dashboard = await getAdminDashboard(new Date('2026-08-31T23:30:00Z'))
+    const dashboard = await getAdminDashboard(organizationId, new Date('2026-08-31T23:30:00Z'))
     expect(dashboard.months[11]!.month).toBe('2026-09')
   })
 })

@@ -7,13 +7,16 @@ import { calculateLine, sumLines, REMINDER_FEE_ORE, stockholmYear } from '../lib
 import { allocateInvoiceNumber } from '../repositories/invoiceNumber.repository.ts'
 import * as invoiceRepository from '../repositories/invoice.repository.ts'
 import * as clientRepository from '../repositories/client.repository.ts'
+import * as organizationRepository from '../repositories/organization.repository.ts'
 import { record, AuditAction, AuditResource } from './audit.service.ts'
-import { sendInvoiceEmail } from './email.service.ts'
+import { sendInvoiceEmail, sellerOf } from './email.service.ts'
 import { getEmailQueue } from '../jobs/queues.ts'
-import { NotFoundError, BusinessRuleError } from '../lib/errors.ts'
+import { NotFoundError, BusinessRuleError, RateLimitError } from '../lib/errors.ts'
+import { spendCustomerEmail, spendInvoiceEmail } from './sendLimits.service.ts'
+import { archiveAtIssue, assertPrintable } from './pdf.service.tsx'
 import type { InvoiceRecord } from '../repositories/invoice.repository.ts'
 import type { CreateInvoiceInput, InvoiceListQuery } from '../validators/invoice.validator.ts'
-import type { AuthenticatedUser } from '../types/auth.ts'
+import type { Actor, AuthenticatedUser } from '../types/auth.ts'
 import type { RequestContext } from './auth.service.ts'
 import type { InvoiceStatus } from '../generated/prisma/client.ts'
 
@@ -25,8 +28,10 @@ import type { InvoiceStatus } from '../generated/prisma/client.ts'
  * Creates a DRAFT invoice.
  *
  * The order matters:
- *   1. Confirm the client exists — otherwise we would burn an invoice number
- *      on an invoice that cannot be created.
+ *   1. Confirm the client exists IN THE ADMIN'S ORGANIZATION — otherwise we
+ *      would burn an invoice number on an invoice that cannot be created.
+ *      Another organization's client id gets the same 404 as one that never
+ *      existed, and advances no series.
  *   2. Calculate every line and the totals, from the items alone.
  *   3. Allocate the invoice number.
  *   4. Write invoice + lines + ledger entry atomically.
@@ -34,10 +39,10 @@ import type { InvoiceStatus } from '../generated/prisma/client.ts'
  */
 export async function createInvoice(
   input: CreateInvoiceInput,
-  actingAdminId: string,
+  actor: Actor,
   context: RequestContext = {}
 ): Promise<InvoiceRecord> {
-  const client = await clientRepository.findClientById(input.clientId)
+  const client = await clientRepository.findClientById(actor.organizationId, input.clientId)
   if (!client) {
     throw new NotFoundError('Kunden')
   }
@@ -76,9 +81,9 @@ export async function createInvoice(
     throw new BusinessRuleError('Fakturans totalbelopp kan inte vara noll')
   }
 
-  const invoiceNumber = await allocateInvoiceNumber(stockholmYear())
+  const invoiceNumber = await allocateInvoiceNumber(actor.organizationId, stockholmYear())
 
-  const invoice = await invoiceRepository.createInvoiceWithItems({
+  const invoice = await invoiceRepository.createInvoiceWithItems(actor.organizationId, {
     invoiceNumber,
     clientId: input.clientId,
     dueDate: input.dueDate,
@@ -91,7 +96,8 @@ export async function createInvoice(
   await record({
     action: AuditAction.INVOICE_CREATED,
     resource: AuditResource.INVOICE,
-    userId: actingAdminId,
+    userId: actor.userId,
+    organizationId: actor.organizationId,
     resourceId: invoice.id,
     ipAddress: context.ip,
     userAgent: context.userAgent
@@ -105,16 +111,15 @@ export async function createInvoice(
 // ─────────────────────────────────────────────────────────────
 
 /**
- * Resolves the caller's own client id, or null for an admin.
+ * A customer's own customer records' ids — one per seller they buy from.
  *
- * A CLIENT's token carries a user id, not a client id — deliberately, since
- * the token holds no more than it must. So every scoped read costs one lookup.
+ * A CLIENT's token carries a user id, not client ids — deliberately, since
+ * the token holds no more than it must, and a seller can add this login as
+ * its customer at any time. So every scoped read costs one lookup.
  */
-async function callerClientId(caller: AuthenticatedUser): Promise<string | null> {
-  if (caller.role === 'ADMIN') return null
-
-  const client = await clientRepository.findClientByUserId(caller.id)
-  return client?.id ?? null
+async function ownClientIds(userId: string): Promise<string[]> {
+  const clients = await clientRepository.findClientsOfUser(userId)
+  return clients.map((client) => client.id)
 }
 
 /**
@@ -130,17 +135,15 @@ export async function getInvoiceForCaller(
   invoiceId: string,
   caller: AuthenticatedUser
 ): Promise<InvoiceRecord> {
-  const invoice = await invoiceRepository.findInvoiceById(invoiceId)
+  // The rule is in the query for both roles: the admin's organization, or
+  // the customer's own records across every seller they buy from.
+  const invoice =
+    caller.role === 'ADMIN'
+      ? await invoiceRepository.findInvoiceById(caller.organizationId, invoiceId)
+      : await invoiceRepository.findInvoiceOfClients(await ownClientIds(caller.id), invoiceId)
+
+  // Missing, another organization's, another customer's: one answer.
   if (!invoice) {
-    throw new NotFoundError('Fakturan')
-  }
-
-  if (caller.role === 'ADMIN') {
-    return invoice
-  }
-
-  const ownClientId = await callerClientId(caller)
-  if (!ownClientId || invoice.clientId !== ownClientId) {
     throw new NotFoundError('Fakturan')
   }
 
@@ -160,7 +163,10 @@ export async function listInvoicesForCaller(
   caller: AuthenticatedUser
 ): Promise<invoiceRepository.ListInvoicesResult> {
   if (caller.role === 'ADMIN') {
-    return invoiceRepository.listInvoices({
+    // clientId narrows WITHIN the organization. Another organization's
+    // client id is not refused — it just matches nothing here, which tells
+    // the caller nothing about whether it exists.
+    return invoiceRepository.listInvoices(caller.organizationId, {
       limit: query.limit,
       offset: query.offset,
       status: query.status,
@@ -169,23 +175,23 @@ export async function listInvoicesForCaller(
     })
   }
 
-  const ownClientId = await callerClientId(caller)
+  const clientIds = await ownClientIds(caller.id)
 
-  // A CLIENT with no client record sees nothing — not an error, just an empty
-  // list. There is nothing to hide and nothing to show.
-  if (!ownClientId) {
+  // A CLIENT with no customer record sees nothing — not an error, just an
+  // empty list. There is nothing to hide and nothing to show.
+  if (clientIds.length === 0) {
     return { invoices: [], total: 0 }
   }
 
-  return invoiceRepository.listInvoices({
+  // Deliberately ignores query.clientId. A client asking for someone else's
+  // invoices is silently scoped back to their own rather than refused —
+  // refusing would confirm the other client id is real. Every seller they
+  // buy from is included; each invoice names its seller.
+  return invoiceRepository.listInvoicesOfClients(clientIds, {
     limit: query.limit,
     offset: query.offset,
     status: query.status,
-    type: query.type,
-    // Deliberately ignores query.clientId. A client asking for someone else's
-    // invoices is silently scoped back to their own rather than refused —
-    // refusing would confirm the other client id is real.
-    clientId: ownClientId
+    type: query.type
   })
 }
 
@@ -233,10 +239,15 @@ export function canTransition(from: InvoiceStatus, to: InvoiceStatus): boolean {
  */
 export async function sendInvoice(
   invoiceId: string,
-  actingAdminId: string,
-  context: RequestContext = {}
+  actor: Actor,
+  context: RequestContext = {},
+  // When the invoice is sent. Now, always, for every route: no request can
+  // pass it. The demo seed alone dates its history in the past — here, so
+  // the ledger row is created with that date instead of edited later
+  // (Transaction is append-only), like issueCreditNote's issuedAt.
+  sentAt: Date = new Date()
 ): Promise<InvoiceRecord> {
-  const invoice = await invoiceRepository.findInvoiceById(invoiceId)
+  const invoice = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
   if (!invoice) {
     throw new NotFoundError('Fakturan')
   }
@@ -247,10 +258,20 @@ export async function sendInvoice(
     )
   }
 
+  // Two checks that must pass BEFORE anything is issued — an invoice that
+  // is numbered, frozen and emailed cannot be taken back (round-7 security
+  // audit):
+  // 1. It can be printed. Its document is stored at issue and served for
+  //    ever; one the renderer cannot draw would be an issued invoice whose
+  //    every download is a 500.
+  await assertPrintable(invoice)
+  // 2. Its email fits today's budgets (per customer, per organization).
+  await spendInvoiceEmail(actor.organizationId, invoice.clientId)
+
   // Status change and ledger entry in one transaction. The expected status is
   // in the WHERE clause, so two concurrent sends cannot both succeed — the
   // second matches no rows and gets the conflict error below.
-  const updated = await invoiceRepository.markSent(invoiceId)
+  const updated = await invoiceRepository.markSent(actor.organizationId, invoiceId, sentAt)
 
   if (!updated) {
     throw new BusinessRuleError('Fakturan ändrades av någon annan. Försök igen.')
@@ -259,20 +280,28 @@ export async function sendInvoice(
   await record({
     action: AuditAction.INVOICE_SENT,
     resource: AuditResource.INVOICE,
-    userId: actingAdminId,
+    userId: actor.userId,
+    organizationId: actor.organizationId,
     resourceId: invoiceId,
     ipAddress: context.ip,
     userAgent: context.userAgent
   })
 
+  // The document, rendered once and stored: every download from now on is
+  // this file (ADR 56, round 7). Awaited, so it is in place before anyone
+  // is told; it never throws — a failure is archived on first download.
+  await archiveAtIssue(updated)
+
   // The customer is told. After the status change and outside its
   // transaction: the invoice IS sent whether or not the mail server is up,
   // and the email service records the attempt either way.
-  const client = await clientRepository.findClientById(updated.clientId)
-  if (client) {
+  const client = await clientRepository.findClientById(actor.organizationId, updated.clientId)
+  const organization = await organizationRepository.findOrganizationById(actor.organizationId)
+  if (client && organization) {
     await sendInvoiceEmail({
       to: client.email,
       clientName: client.name,
+      seller: sellerOf(updated, organization),
       invoiceNumber: updated.invoiceNumber,
       grossTotalOre: updated.grossTotalOre,
       currency: updated.currency,
@@ -311,10 +340,15 @@ export async function sendInvoice(
  */
 export async function issueCreditNote(
   originalId: string,
-  actingAdminId: string,
-  context: RequestContext = {}
+  actor: Actor,
+  context: RequestContext = {},
+  // When the credit note is dated. Now, always, for every route: no request
+  // can pass it. The demo seed alone dates its history in the past — HERE,
+  // so the document archived below carries that date, rather than being
+  // re-dated after it was stored.
+  issuedAt: Date = new Date()
 ): Promise<{ creditNote: InvoiceRecord; original: InvoiceRecord }> {
-  const original = await invoiceRepository.findInvoiceById(originalId)
+  const original = await invoiceRepository.findInvoiceById(actor.organizationId, originalId)
   if (!original) {
     throw new NotFoundError('Fakturan')
   }
@@ -357,14 +391,14 @@ export async function issueCreditNote(
   // Same series as invoices. The law counts a credit note as an invoice, and
   // a separate numbering would leave a gap in the "real" series that someone
   // would have to explain.
-  const creditNoteNumber = await allocateInvoiceNumber(stockholmYear())
+  const creditNoteNumber = await allocateInvoiceNumber(actor.organizationId, stockholmYear())
 
-  const result = await invoiceRepository.createCreditNote({
+  const result = await invoiceRepository.createCreditNote(actor.organizationId, {
     originalId,
     creditNoteNumber,
     clientId: original.clientId,
     currency: original.currency,
-    issuedAt: new Date(),
+    issuedAt,
     netTotalOre: totals.netTotalOre,
     vatTotalOre: totals.vatTotalOre,
     grossTotalOre: totals.grossTotalOre,
@@ -378,11 +412,17 @@ export async function issueCreditNote(
   await record({
     action: AuditAction.CREDIT_NOTE_ISSUED,
     resource: AuditResource.INVOICE,
-    userId: actingAdminId,
+    userId: actor.userId,
+    organizationId: actor.organizationId,
     resourceId: result.creditNote.id,
     ipAddress: context.ip,
     userAgent: context.userAgent
   })
+
+  // The credit note is a document of its own: archived as issued, like an
+  // invoice at send. The cancelled original keeps the document IT was
+  // issued as — "KREDITERAD" is the ledger's news, not a new original.
+  await archiveAtIssue(result.creditNote)
 
   return result
 }
@@ -390,6 +430,24 @@ export async function issueCreditNote(
 // ─────────────────────────────────────────────────────────────
 // Reminders
 // ─────────────────────────────────────────────────────────────
+
+const notRemindable = (status: string) =>
+  new BusinessRuleError(`En faktura med status ${status} kan inte påminnas`)
+
+/** True while the last reminder is less than a day old. */
+const remindedRecently = (invoice: InvoiceRecord, now: Date) =>
+  invoice.reminderSentAt !== null &&
+  now.getTime() - invoice.reminderSentAt.getTime() < invoiceRepository.REMINDER_GAP_MS
+
+/** 429 with the time until the next reminder is allowed. */
+const tooSoon = (invoice: InvoiceRecord, now: Date) =>
+  new RateLimitError(
+    Math.max(
+      1,
+      Math.ceil(((invoice.reminderSentAt?.getTime() ?? 0) + invoiceRepository.REMINDER_GAP_MS - now.getTime()) / 1000)
+    ),
+    'En påminnelse har redan skickats för fakturan det senaste dygnet. Försök igen senare.'
+  )
 
 export type ReminderOutcome = {
   invoice: InvoiceRecord
@@ -412,10 +470,10 @@ export type ReminderOutcome = {
  */
 export async function sendReminder(
   invoiceId: string,
-  actingAdminId: string,
+  actor: Actor,
   context: RequestContext = {}
 ): Promise<ReminderOutcome> {
-  const invoice = await invoiceRepository.findInvoiceById(invoiceId)
+  const invoice = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
   if (!invoice) {
     throw new NotFoundError('Fakturan')
   }
@@ -425,26 +483,45 @@ export async function sendReminder(
   }
 
   if (invoice.status !== 'SENT' && invoice.status !== 'OVERDUE') {
-    throw new BusinessRuleError(`En faktura med status ${invoice.status} kan inte påminnas`)
+    throw notRemindable(invoice.status)
   }
 
+  // At most one a day per invoice (the writes below enforce it too, for two
+  // clicks at once), and every reminder counts toward the organization's
+  // daily customer-email cap — counted before anything is charged or sent.
   const now = new Date()
+  if (remindedRecently(invoice, now)) throw tooSoon(invoice, now)
+  await spendCustomerEmail(actor.organizationId)
+
   let feeCharged = false
-  let updated = await invoiceRepository.chargeReminderFee(invoiceId, REMINDER_FEE_ORE, now)
+  let updated = await invoiceRepository.chargeReminderFee(
+    actor.organizationId,
+    invoiceId,
+    REMINDER_FEE_ORE,
+    now
+  )
 
   if (updated) {
     feeCharged = true
   } else {
-    // Already charged once. Just record that another reminder went out.
-    await invoiceRepository.markReminderSent(invoiceId, now)
-    updated = await invoiceRepository.findInvoiceById(invoiceId)
+    // Already charged once — or no longer outstanding, or reminded a moment
+    // ago by a concurrent click: both writes guard on SENT/OVERDUE and on
+    // the 24-hour gap. Then answer exactly what a request arriving a moment
+    // later would get, and send nothing: no email, no audit row.
+    const marked = await invoiceRepository.markReminderSent(actor.organizationId, invoiceId, now)
+    updated = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
     if (!updated) throw new NotFoundError('Fakturan')
+    if (!marked) {
+      const open = updated.status === 'SENT' || updated.status === 'OVERDUE'
+      throw open && remindedRecently(updated, now) ? tooSoon(updated, now) : notRemindable(updated.status)
+    }
   }
 
   await record({
     action: AuditAction.REMINDER_SENT,
     resource: AuditResource.INVOICE,
-    userId: actingAdminId,
+    userId: actor.userId,
+    organizationId: actor.organizationId,
     resourceId: invoiceId,
     ipAddress: context.ip,
     userAgent: context.userAgent
@@ -468,10 +545,10 @@ export async function sendReminder(
  */
 export async function deleteDraft(
   invoiceId: string,
-  actingAdminId: string,
+  actor: Actor,
   context: RequestContext = {}
 ): Promise<void> {
-  const invoice = await invoiceRepository.findInvoiceById(invoiceId)
+  const invoice = await invoiceRepository.findInvoiceById(actor.organizationId, invoiceId)
   if (!invoice) {
     throw new NotFoundError('Fakturan')
   }
@@ -482,7 +559,7 @@ export async function deleteDraft(
     )
   }
 
-  const deleted = await invoiceRepository.deleteDraftInvoice(invoiceId)
+  const deleted = await invoiceRepository.deleteDraftInvoice(actor.organizationId, invoiceId)
   if (!deleted) {
     // It was sent between our check and the delete.
     throw new BusinessRuleError('Fakturan kunde inte raderas — den har skickats.')
@@ -491,7 +568,8 @@ export async function deleteDraft(
   await record({
     action: AuditAction.INVOICE_DELETED,
     resource: AuditResource.INVOICE,
-    userId: actingAdminId,
+    userId: actor.userId,
+    organizationId: actor.organizationId,
     resourceId: invoiceId,
     ipAddress: context.ip,
     userAgent: context.userAgent

@@ -14,6 +14,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api, ApiError } from '../lib/api.ts'
 import { useAuth } from '../lib/auth.tsx'
+import { InvoiceStatusNote } from '../components/InvoiceStatusNote.tsx'
 import type { Invoice, AuditLogResponse } from '../lib/types.ts'
 import {
   Button,
@@ -153,9 +154,20 @@ function InvoiceDetail({ id }: { id: string | undefined }) {
           <div className="flex flex-wrap items-center gap-3">
             <StatusBadge status={invoice.status} type={invoice.type} />
 
-            <Button variant="secondary" onClick={() => pdf.mutate()} isLoading={pdf.isPending}>
-              PDF
-            </Button>
+            {/* The PDF and, beside it, where the invoice stands now: the
+                archived PDF shows it as it was sent, so a paid or credited
+                invoice would otherwise look unpaid. Both roles see this. */}
+            <div className="flex items-center gap-3">
+              <Button
+                variant="secondary"
+                onClick={() => pdf.mutate()}
+                isLoading={pdf.isPending}
+                aria-describedby="pdf-status"
+              >
+                PDF
+              </Button>
+              <InvoiceStatusNote invoice={invoice} id="pdf-status" />
+            </div>
 
             {isAdmin && invoice.status === 'DRAFT' && (
               <Button onClick={() => send.mutate()} isLoading={send.isPending}>

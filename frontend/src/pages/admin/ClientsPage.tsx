@@ -1,4 +1,10 @@
-// ClientsPage.tsx — admin: list customers and add one.
+// ClientsPage.tsx — admin: list customers, add one, and resend an invite.
+//
+// "Inbjudan ej accepterad" comes from the API's inviteAccepted, which is
+// decided per customer RECORD: has this person signed in since this seller
+// added them (ADR 56). Never from whether the login has a password — that
+// would show this seller that an address it just added is someone else's
+// active customer.
 
 import { useState, type FormEvent } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -66,6 +72,7 @@ function ClientTable({ clients }: { clients: Client[] }) {
             <th className="px-6 py-3 font-medium">E-post</th>
             <th className="px-6 py-3 font-medium">Telefon</th>
             <th className="px-6 py-3 font-medium">Kund sedan</th>
+            <th className="px-6 py-3 font-medium">Inbjudan</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-100">
@@ -75,10 +82,60 @@ function ClientTable({ clients }: { clients: Client[] }) {
               <td className="px-6 py-4 text-slate-600">{client.email}</td>
               <td className="px-6 py-4 text-slate-600">{client.phone ?? '—'}</td>
               <td className="px-6 py-4 text-slate-500">{formatDate(client.createdAt)}</td>
+              <td className="px-6 py-4">
+                <InviteCell client={client} />
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
+    </div>
+  )
+}
+
+/**
+ * The invite's state for one customer, and the way to send it again.
+ *
+ * The API answers 202 whatever the login is — a fresh set-password link for
+ * a pending one, "log in as usual" for an active one — so the confirmation
+ * says only that it went out, never which kind. A 429 (three per customer
+ * an hour, or the company's daily cap) is shown in the API's own words.
+ */
+export function InviteCell({ client }: { client: Client }) {
+  const resend = useMutation({
+    mutationFn: () => api.post<{ status: 'accepted' }>(`/clients/${client.id}/resend-invite`)
+  })
+
+  if (client.inviteAccepted !== false) {
+    return <span className="text-slate-500">Accepterad</span>
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <span className="inline-flex rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900">
+        Inbjudan ej accepterad
+      </span>
+      {resend.isSuccess ? (
+        <p className="text-xs text-emerald-800" role="status">
+          Inbjudan skickad igen.
+        </p>
+      ) : (
+        <div>
+          <Button
+            variant="secondary"
+            className="px-3 py-1 text-xs"
+            onClick={() => resend.mutate()}
+            isLoading={resend.isPending}
+          >
+            Skicka inbjudan igen
+          </Button>
+        </div>
+      )}
+      {resend.error && (
+        <p className="text-xs text-red-700" role="alert">
+          {resend.error instanceof ApiError ? resend.error.message : 'Kunde inte nå servern.'}
+        </p>
+      )}
     </div>
   )
 }

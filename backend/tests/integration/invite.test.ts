@@ -5,10 +5,13 @@ import type { FastifyInstance } from 'fastify'
 import {
   buildTestApp,
   createTestUser,
+  createTestOrganization,
+  clientUserId,
   loginAs,
   authed,
   clearRateLimits,
   cleanupUsers,
+  cleanupOrganizations,
   uniqueSuffix,
   TEST_PASSWORD,
   prisma
@@ -19,6 +22,7 @@ import {
 } from '../../src/services/passwordToken.service.ts'
 
 let app: FastifyInstance
+let organizationId: string
 const suffix = uniqueSuffix()
 const ADMIN_EMAIL = `inv-admin-${suffix}@fakturly.se`
 const CLIENT_EMAIL = `invitee-${suffix}@kund.se`
@@ -31,7 +35,8 @@ const userIds: string[] = []
 
 beforeAll(async () => {
   app = await buildTestApp()
-  adminId = (await createTestUser(ADMIN_EMAIL, 'ADMIN')).id
+  organizationId = (await createTestOrganization()).id
+  adminId = (await createTestUser(organizationId, ADMIN_EMAIL, 'ADMIN')).id
   userIds.push(adminId)
   adminToken = (await loginAs(app, ADMIN_EMAIL, '198.51.100.70')).accessToken
 })
@@ -40,6 +45,7 @@ afterAll(async () => {
   await prisma.emailLog.deleteMany({ where: { userId: { in: userIds } } })
   await prisma.passwordToken.deleteMany({ where: { userId: { in: userIds } } })
   await cleanupUsers(userIds)
+  await cleanupOrganizations([organizationId])
   await clearRateLimits()
 })
 
@@ -59,7 +65,7 @@ describe('provisioning issues an invite', () => {
     })
 
     expect(res.statusCode).toBe(201)
-    inviteeUserId = res.json().client.userId
+    inviteeUserId = (await clientUserId(res.json().client.id))
     userIds.push(inviteeUserId)
 
     const tokens = await prisma.passwordToken.findMany({ where: { userId: inviteeUserId } })
@@ -109,6 +115,20 @@ describe('provisioning issues an invite', () => {
 })
 
 describe('redeeming the invite', () => {
+  test('activates the login: passwordSetAt goes from null to now', async () => {
+    // Provisioned, never redeemed: pending. Whether a second seller's
+    // addition sends an invite or "log in as usual" depends on this (ADR 56).
+    await prisma.user.update({ where: { id: inviteeUserId }, data: { passwordSetAt: null } })
+    const { token } = await issuePasswordToken(inviteeUserId, 'INVITE')
+
+    const before = Date.now()
+    expect((await setPassword(token, NEW_PASSWORD)).statusCode).toBe(204)
+
+    const user = await prisma.user.findUniqueOrThrow({ where: { id: inviteeUserId } })
+    expect(user.passwordSetAt).not.toBeNull()
+    expect(user.passwordSetAt!.getTime()).toBeGreaterThanOrEqual(before - 1000)
+  })
+
   test('a valid token sets the password', async () => {
     const { token } = await issuePasswordToken(inviteeUserId, 'INVITE')
     await clearRateLimits()

@@ -1,4 +1,10 @@
 // invoice.repository.ts — database queries for Invoice.
+//
+// Tenant-scoped (ADR 56): every function takes the organizationId FIRST and
+// puts it in every WHERE, so another organization's invoice is simply not
+// found — answered as 404, exactly like an id that never existed. The one
+// deliberate crossing is named for it: findInvoiceByIdUnscoped, for the
+// Stripe webhook, which is told an invoice id and nothing else.
 
 import { prisma } from '../lib/prisma.ts'
 import type { InvoiceStatus, InvoiceType, TransactionType, Prisma } from '../generated/prisma/client.ts'
@@ -7,6 +13,10 @@ import type { InvoiceStatus, InvoiceType, TransactionType, Prisma } from '../gen
 const invoiceSelect = {
   id: true,
   invoiceNumber: true,
+  organizationId: true,
+  // The seller, by name: a customer of two sellers sees both sellers'
+  // invoices in one list, and the portal groups them by this.
+  organization: { select: { id: true, name: true } },
   clientId: true,
   currency: true,
   status: true,
@@ -31,6 +41,19 @@ const invoiceSelect = {
   sentAt: true,
   paidAt: true,
   createdAt: true,
+  // The seller as it was when the invoice was issued; null while a DRAFT.
+  // For the PDF only — toPublicInvoice does not return them.
+  sellerName: true,
+  sellerOrgNumber: true,
+  sellerVatNumber: true,
+  sellerAddress: true,
+  sellerEmail: true,
+  sellerBankgiro: true,
+  sellerFSkatt: true,
+  // The buyer as it was when issued; null while a DRAFT. For the PDF.
+  buyerName: true,
+  buyerAddress: true,
+  buyerEmail: true,
   // The ledger, oldest first. Returned with the invoice because it is the
   // invoice's explanation: every öre of the amount due traces to a row here.
   transactions: {
@@ -81,6 +104,8 @@ export type LedgerRow = {
 export type InvoiceRecord = {
   id: string
   invoiceNumber: string
+  organizationId: string
+  organization: { id: string; name: string }
   clientId: string
   currency: string
   status: InvoiceStatus
@@ -100,6 +125,16 @@ export type InvoiceRecord = {
   sentAt: Date | null
   paidAt: Date | null
   createdAt: Date
+  sellerName: string | null
+  sellerOrgNumber: string | null
+  sellerVatNumber: string | null
+  sellerAddress: string | null
+  sellerEmail: string | null
+  sellerBankgiro: string | null
+  sellerFSkatt: boolean | null
+  buyerName: string | null
+  buyerAddress: string | null
+  buyerEmail: string | null
   transactions: LedgerRow[]
   items: InvoiceItemRecord[]
 }
@@ -146,10 +181,14 @@ export type CreateInvoiceData = {
  * duplicate, which is not.
  */
 export async function createInvoiceWithItems(
+  organizationId: string,
   data: CreateInvoiceData
 ): Promise<InvoiceRecord> {
   return prisma.invoice.create({
     data: {
+      // With clientId, the composite foreign key: the database itself refuses
+      // this row if the client is not THIS organization's.
+      organizationId,
       invoiceNumber: data.invoiceNumber,
       clientId: data.clientId,
       dueDate: data.dueDate,
@@ -181,18 +220,75 @@ export async function createInvoiceWithItems(
  * two ledger rows are written for one invoice. With it, the second update
  * matches no rows and returns null.
  */
-export async function markSent(id: string): Promise<InvoiceRecord | null> {
+/**
+ * The organization's details as they are now, in the shape of Invoice's
+ * seller* columns. Read inside the issuing transaction, so the snapshot is
+ * what was committed when the invoice was issued.
+ */
+async function sellerSnapshot(tx: Prisma.TransactionClient, organizationId: string) {
+  const organization = await tx.organization.findUniqueOrThrow({
+    where: { id: organizationId },
+    select: { name: true, orgNumber: true, vatNumber: true, address: true, email: true, bankgiro: true, fSkatt: true }
+  })
+  return {
+    sellerName: organization.name,
+    sellerOrgNumber: organization.orgNumber,
+    sellerVatNumber: organization.vatNumber,
+    sellerAddress: organization.address,
+    sellerEmail: organization.email,
+    sellerBankgiro: organization.bankgiro,
+    sellerFSkatt: organization.fSkatt
+  }
+}
+
+/**
+ * The customer's details as they are now, in the shape of Invoice's buyer*
+ * columns — read inside the issuing transaction, within the organization.
+ * Null when the customer is not this organization's (the caller then
+ * matches nothing and returns null, like any other refused write).
+ */
+async function buyerSnapshot(tx: Prisma.TransactionClient, organizationId: string, clientId: string) {
+  const client = await tx.client.findUnique({
+    where: { id_organizationId: { id: clientId, organizationId } },
+    select: { name: true, address: true, email: true }
+  })
+  if (!client) return null
+  return { buyerName: client.name, buyerAddress: client.address, buyerEmail: client.email }
+}
+
+export async function markSent(
+  organizationId: string,
+  id: string,
+  // The moment of sending: the invoice's sentAt and its ledger row's date.
+  // Now, for every route; only the demo seed passes a past date, so that
+  // its rows are created with their date rather than edited afterwards.
+  sentAt: Date = new Date()
+): Promise<InvoiceRecord | null> {
   return prisma.$transaction(async (tx) => {
+    // Whose invoice is it? Scoped like every read here: another
+    // organization's id finds nothing, and nothing below runs.
+    const draft = await tx.invoice.findFirst({
+      where: { id, organizationId, status: 'DRAFT' },
+      select: { clientId: true }
+    })
+    if (!draft) return null
+    const buyer = await buyerSnapshot(tx, organizationId, draft.clientId)
+    if (!buyer) return null
+
+    // The status, the seller and the buyer in ONE statement: the database's
+    // CHECKs allow no moment where the invoice is issued and lacks either.
+    // The status guard stays in the WHERE — two sends at once still match
+    // one row between them.
     const updated = await tx.invoice.updateMany({
-      where: { id, status: 'DRAFT' },
-      data: { status: 'SENT', sentAt: new Date() }
+      where: { id, organizationId, status: 'DRAFT' },
+      data: { status: 'SENT', sentAt, ...(await sellerSnapshot(tx, organizationId)), ...buyer }
     })
 
     // Zero rows: someone else sent it first, or it is no longer a draft.
     if (updated.count === 0) return null
 
     const invoice = await tx.invoice.findUniqueOrThrow({
-      where: { id },
+      where: { id_organizationId: { id, organizationId } },
       select: invoiceSelect
     })
 
@@ -200,12 +296,14 @@ export async function markSent(id: string): Promise<InvoiceRecord | null> {
     // correction is a new row with a negative amount.
     await tx.transaction.create({
       data: {
+        organizationId,
         invoiceId: invoice.id,
         type: 'INVOICE_CREATED',
         // Gross: what the client actually owes, VAT included.
         amountOre: invoice.grossTotalOre,
         currency: invoice.currency,
-        description: `Faktura ${invoice.invoiceNumber} utfärdad`
+        description: `Faktura ${invoice.invoiceNumber} utfärdad`,
+        createdAt: sentAt
       }
     })
 
@@ -213,8 +311,62 @@ export async function markSent(id: string): Promise<InvoiceRecord | null> {
   })
 }
 
-export async function findInvoiceById(id: string): Promise<InvoiceRecord | null> {
+export async function findInvoiceById(
+  organizationId: string,
+  id: string
+): Promise<InvoiceRecord | null> {
+  return prisma.invoice.findUnique({
+    where: { id_organizationId: { id, organizationId } },
+    select: invoiceSelect
+  })
+}
+
+/**
+ * An invoice by id alone, from ANY organization. Deliberately unscoped.
+ *
+ * For the Stripe webhook only: Stripe tells us an invoice id and nothing
+ * else, so the organization has to be learned from the row. The caller then
+ * cross-checks it against the organization recorded in the checkout
+ * session, and does every write scoped to it. Anywhere else, this is the
+ * bug that leaks one company's invoices to another — hence the name, so
+ * `grep -rn Unscoped src` lists every crossing there is.
+ */
+export async function findInvoiceByIdUnscoped(id: string): Promise<InvoiceRecord | null> {
   return prisma.invoice.findUnique({ where: { id }, select: invoiceSelect })
+}
+
+/**
+ * What a customer may see: invoices addressed to one of their own customer
+ * records, and never a DRAFT (owner's decision, ADR 56). A draft has not
+ * been issued — it has no due date anyone agreed to, its amounts may still
+ * change, and its number may yet become a documented gap. It is not an
+ * invoice to anyone but its seller.
+ *
+ * `NOT`, not `status: { not: 'DRAFT' }`: the list below spreads a status
+ * filter from the query string over this, and a `status` key there would
+ * REPLACE one here — `?status=DRAFT` would have brought the drafts back.
+ * A separate key cannot be overwritten.
+ */
+function visibleToCustomer(clientIds: string[]): Prisma.InvoiceWhereInput {
+  return { clientId: { in: clientIds }, NOT: { status: 'DRAFT' } }
+}
+
+/**
+ * An invoice, if this customer may see it.
+ *
+ * The portal's read. Scoped by the caller's own Client ids — one per seller
+ * they buy from — not by an organization: a customer of two sellers may see
+ * both sellers' invoices, and nobody else's. A draft answers exactly like an
+ * id that never existed.
+ */
+export async function findInvoiceOfClients(
+  clientIds: string[],
+  id: string
+): Promise<InvoiceRecord | null> {
+  return prisma.invoice.findFirst({
+    where: { id, ...visibleToCustomer(clientIds) },
+    select: invoiceSelect
+  })
 }
 
 export type ListInvoicesFilter = {
@@ -222,7 +374,7 @@ export type ListInvoicesFilter = {
   offset: number
   status?: InvoiceStatus | undefined
   type?: InvoiceType | undefined
-  /** When set, only this client's invoices. This is how a CLIENT is scoped. */
+  /** When set, only this customer's invoices — within the organization. */
   clientId?: string | undefined
 }
 
@@ -231,11 +383,39 @@ export type ListInvoicesResult = {
   total: number
 }
 
+/** An organization's invoices — the admin list. */
 export async function listInvoices(
+  organizationId: string,
   filter: ListInvoicesFilter
 ): Promise<ListInvoicesResult> {
-  const where = {
-    ...(filter.clientId ? { clientId: filter.clientId } : {}),
+  return pageOfInvoices(
+    {
+      organizationId,
+      ...(filter.clientId ? { clientId: filter.clientId } : {})
+    },
+    filter
+  )
+}
+
+/** The invoices this customer may see — the portal list, across every
+ *  seller the caller buys from. Drafts are not in it, nor in its total. */
+export async function listInvoicesOfClients(
+  clientIds: string[],
+  filter: Omit<ListInvoicesFilter, 'clientId'>
+): Promise<ListInvoicesResult> {
+  return pageOfInvoices(visibleToCustomer(clientIds), filter)
+}
+
+/**
+ * One page plus its total. Private: callers go through the two functions
+ * above, so no caller can ask for a page with no scope at all.
+ */
+async function pageOfInvoices(
+  scope: Prisma.InvoiceWhereInput,
+  filter: Omit<ListInvoicesFilter, 'clientId'>
+): Promise<ListInvoicesResult> {
+  const where: Prisma.InvoiceWhereInput = {
+    ...scope,
     ...(filter.status ? { status: filter.status } : {}),
     ...(filter.type ? { type: filter.type } : {})
   }
@@ -273,10 +453,12 @@ export async function listInvoices(
  * handled", not as an error.
  */
 export async function markPaid(
+  organizationId: string,
   id: string,
-  payment: { stripePaymentId: string; amountOre: number }
+  payment: { stripePaymentId: string; amountOre: number },
+  paidAt: Date = new Date()
 ): Promise<InvoiceRecord | null> {
-  return prisma.$transaction((tx) => markPaidWithin(tx, id, payment))
+  return prisma.$transaction((tx) => markPaidWithin(tx, organizationId, id, payment, paidAt))
 }
 
 /**
@@ -286,17 +468,21 @@ export async function markPaid(
  */
 export async function markPaidWithin(
   tx: Prisma.TransactionClient,
+  organizationId: string,
   id: string,
-  payment: { stripePaymentId: string; amountOre: number }
+  payment: { stripePaymentId: string; amountOre: number },
+  // When the money arrived: paidAt and the ledger row's date. Now, for the
+  // webhook; the demo seed passes its story's date (see markSent).
+  paidAt: Date = new Date()
 ): Promise<InvoiceRecord | null> {
   {
     const updated = await tx.invoice.updateMany({
       // type: INVOICE — a credit note is never paid; it is money going the
       // other way, and settling it here would record a phantom receipt.
-      where: { id, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
+      where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
       data: {
         status: 'PAID',
-        paidAt: new Date(),
+        paidAt,
         stripePaymentId: payment.stripePaymentId
       }
     })
@@ -304,12 +490,13 @@ export async function markPaidWithin(
     if (updated.count === 0) return null
 
     const invoice = await tx.invoice.findUniqueOrThrow({
-      where: { id },
+      where: { id_organizationId: { id, organizationId } },
       select: invoiceSelect
     })
 
     await tx.transaction.create({
       data: {
+        organizationId,
         invoiceId: invoice.id,
         type: 'PAYMENT_RECEIVED',
         // The amount Stripe actually collected, not what we expected. If they
@@ -317,7 +504,8 @@ export async function markPaidWithin(
         // discrepancy is the finding, and hiding it would be the bug.
         amountOre: payment.amountOre,
         currency: invoice.currency,
-        description: `Betalning mottagen för faktura ${invoice.invoiceNumber}`
+        description: `Betalning mottagen för faktura ${invoice.invoiceNumber}`,
+        createdAt: paidAt
       }
     })
 
@@ -325,22 +513,66 @@ export async function markPaidWithin(
   }
 }
 
-/** Stores the Stripe checkout session id on an invoice. */
+/** What the caller read before asking Stripe for a link — see attachCheckoutSession. */
+export type CheckoutBasis = {
+  /** The link (or payment id) stored at the time. */
+  stripePaymentId: string | null
+  /** The two parts of the amount that can change after sending. */
+  lateFeeOre: number
+  reminderFeeOre: number
+}
+
+/**
+ * Stores the Stripe checkout session id on a payable invoice — a
+ * compare-and-swap: only while the invoice still looks as `basis` says the
+ * caller read it. False when no invoice matched: another organization's, one
+ * that stopped being payable since the caller looked (paid or credited a
+ * moment ago), one whose link someone else replaced, or one whose amount
+ * changed — a late fee or reminder fee committed after the read.
+ *
+ * The status is in the WHERE because the column is shared: markPaid writes
+ * the PAYMENT's id into it. Without the guard, a link created just as the
+ * old one was paid would overwrite the only reference to that payment.
+ *
+ * The stored link is in the WHERE because two requests at once (a
+ * double-click, two admins) both read the same old link. Without it both
+ * writes succeed, the later one wins, and the other request's link is stored
+ * nowhere and expired by no one — payable for 24 hours beside the real one.
+ *
+ * The fees are in the WHERE because the link's amount was computed from them.
+ * A reminder fee charged between the read and this write would leave a link
+ * for less than is owed — the customer pays it in good faith, and the
+ * invoice is still not settled.
+ */
 export async function attachCheckoutSession(
+  organizationId: string,
   id: string,
-  sessionId: string
-): Promise<void> {
-  await prisma.invoice.update({
-    where: { id },
+  sessionId: string,
+  basis: CheckoutBasis
+): Promise<boolean> {
+  const updated = await prisma.invoice.updateMany({
+    where: {
+      id,
+      organizationId,
+      type: 'INVOICE',
+      status: { in: ['SENT', 'OVERDUE'] },
+      // null here means IS NULL in SQL: "still no link at all".
+      stripePaymentId: basis.stripePaymentId,
+      lateFeeOre: basis.lateFeeOre,
+      reminderFeeOre: basis.reminderFeeOre
+    },
     data: { stripePaymentId: sessionId }
   })
+  return updated.count > 0
 }
 
 /** Deletes a DRAFT invoice. Items cascade; see the schema. */
-export async function deleteDraftInvoice(id: string): Promise<boolean> {
+export async function deleteDraftInvoice(organizationId: string, id: string): Promise<boolean> {
   // The status condition is in the WHERE clause, not just checked beforehand.
   // A check-then-delete could race with a send.
-  const result = await prisma.invoice.deleteMany({ where: { id, status: 'DRAFT' } })
+  const result = await prisma.invoice.deleteMany({
+    where: { id, organizationId, status: 'DRAFT' }
+  })
   return result.count > 0
 }
 
@@ -385,23 +617,40 @@ export type CreateCreditNoteData = {
  * credited it first.
  */
 export async function createCreditNote(
+  organizationId: string,
   data: CreateCreditNoteData
 ): Promise<{ creditNote: InvoiceRecord; original: InvoiceRecord } | null> {
-  return prisma.$transaction(async (tx) => {
-    const before = await tx.invoice.findUnique({
-      where: { id: data.originalId },
-      select: { lateFeeOre: true, reminderFeeOre: true, invoiceNumber: true }
-    })
-    if (!before) return null
+  const original = { id_organizationId: { id: data.originalId, organizationId } }
 
+  return prisma.$transaction(async (tx) => {
+    // The guarded write comes FIRST, so it is the only gate: another
+    // organization's id, a draft, or an invoice paid or credited a moment
+    // ago all stop here, and nothing else in this function runs.
     const cancelled = await tx.invoice.updateMany({
-      where: { id: data.originalId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] } },
+      where: {
+        id: data.originalId,
+        organizationId,
+        type: 'INVOICE',
+        status: { in: ['SENT', 'OVERDUE'] }
+      },
       data: { status: 'CREDITED' }
     })
     if (cancelled.count === 0) return null
 
+    // Read the fees AFTER the write, under the row lock it now holds. Read
+    // before it, a late fee the overdue job committed in between would be
+    // missed: the UPDATE re-checks its WHERE (OVERDUE still matches), but no
+    // LATE_FEE_WAIVED row would be written and the ledger would not sum to 0.
+    const before = await tx.invoice.findUniqueOrThrow({
+      where: original,
+      select: { lateFeeOre: true, reminderFeeOre: true, invoiceNumber: true }
+    })
+
     const creditNote = await tx.invoice.create({
       data: {
+        // Same organization as the original — and the same series: the law
+        // counts a credit note as an invoice.
+        organizationId,
         invoiceNumber: data.creditNoteNumber,
         clientId: data.clientId,
         currency: data.currency,
@@ -410,12 +659,17 @@ export async function createCreditNote(
         status: 'SENT',
         issueDate: data.issuedAt,
         sentAt: data.issuedAt,
+        createdAt: data.issuedAt,
         // Nothing is due on a credit note, but the column is required; the
         // issue date says "settled now" and keeps it out of any overdue logic.
         dueDate: data.issuedAt,
         netTotalOre: data.netTotalOre,
         vatTotalOre: data.vatTotalOre,
         grossTotalOre: data.grossTotalOre,
+        // A new document, issued now: the seller and the buyer as they are
+        // now — not as they were on the invoice it cancels.
+        ...(await sellerSnapshot(tx, organizationId)),
+        ...(await buyerOrThrow(tx, organizationId, data.clientId)),
         items: { create: data.items }
       },
       select: invoiceSelect
@@ -423,22 +677,28 @@ export async function createCreditNote(
 
     await tx.transaction.create({
       data: {
+        organizationId,
         invoiceId: data.originalId,
         type: 'CREDIT_NOTE_ISSUED',
         amountOre: data.grossTotalOre, // already negative
         currency: data.currency,
-        description: `Krediterad genom kreditfaktura ${data.creditNoteNumber}`
+        description: `Krediterad genom kreditfaktura ${data.creditNoteNumber}`,
+        // Every row of this credit note carries its date — now, or the
+        // demo's past (issuedAt) — instead of being re-dated afterwards.
+        createdAt: data.issuedAt
       }
     })
 
     if (before.lateFeeOre > 0) {
       await tx.transaction.create({
         data: {
+          organizationId,
           invoiceId: data.originalId,
           type: 'LATE_FEE_WAIVED',
           amountOre: -before.lateFeeOre,
           currency: data.currency,
-          description: `Dröjsmålsränta avskriven — faktura ${before.invoiceNumber} krediterad`
+          description: `Dröjsmålsränta avskriven — faktura ${before.invoiceNumber} krediterad`,
+          createdAt: data.issuedAt
         }
       })
     }
@@ -446,27 +706,50 @@ export async function createCreditNote(
     if (before.reminderFeeOre > 0) {
       await tx.transaction.create({
         data: {
+          organizationId,
           invoiceId: data.originalId,
           type: 'REMINDER_FEE_WAIVED',
           amountOre: -before.reminderFeeOre,
           currency: data.currency,
-          description: `Påminnelseavgift avskriven — faktura ${before.invoiceNumber} krediterad`
+          description: `Påminnelseavgift avskriven — faktura ${before.invoiceNumber} krediterad`,
+          createdAt: data.issuedAt
         }
       })
     }
 
-    const original = await tx.invoice.findUniqueOrThrow({
-      where: { id: data.originalId },
+    const updatedOriginal = await tx.invoice.findUniqueOrThrow({
+      where: original,
       select: invoiceSelect
     })
 
-    return { creditNote, original }
+    return { creditNote, original: updatedOriginal }
   })
+}
+
+/** For createCreditNote: the original's customer is this organization's. */
+async function buyerOrThrow(tx: Prisma.TransactionClient, organizationId: string, clientId: string) {
+  const buyer = await buyerSnapshot(tx, organizationId, clientId)
+  if (!buyer) throw new Error(`Credit note for a customer outside organization ${organizationId}`)
+  return buyer
 }
 
 // ─────────────────────────────────────────────────────────────
 // Reminders
 // ─────────────────────────────────────────────────────────────
+
+/**
+ * At most one reminder per invoice per 24 hours (round 7). A reminder is an
+ * email from our domain to the seller's customer; without a gap, one click
+ * after another is a way to flood a stranger's inbox in our name. Enforced
+ * in the WHERE of both writes below, like the fee's "once": two clicks at
+ * the same moment cannot both stamp a reminder.
+ */
+export const REMINDER_GAP_MS = 24 * 60 * 60 * 1000
+
+/** "No reminder yet, or the last one at least REMINDER_GAP_MS before now." */
+const remindableAt = (now: Date) => ({
+  OR: [{ reminderSentAt: null }, { reminderSentAt: { lte: new Date(now.getTime() - REMINDER_GAP_MS) } }]
+})
 
 /**
  * Charges the statutory reminder fee — once — and stamps the reminder.
@@ -479,26 +762,40 @@ export async function createCreditNote(
  * open). The caller may still send the email; it just cannot charge again.
  */
 export async function chargeReminderFee(
+  organizationId: string,
   id: string,
   feeOre: number,
   sentAt: Date
 ): Promise<InvoiceRecord | null> {
   return prisma.$transaction(async (tx) => {
     const updated = await tx.invoice.updateMany({
-      where: { id, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] }, reminderFeeOre: 0 },
+      where: {
+        id,
+        organizationId,
+        type: 'INVOICE',
+        status: { in: ['SENT', 'OVERDUE'] },
+        reminderFeeOre: 0,
+        ...remindableAt(sentAt)
+      },
       data: { reminderFeeOre: feeOre, reminderSentAt: sentAt }
     })
     if (updated.count === 0) return null
 
-    const invoice = await tx.invoice.findUniqueOrThrow({ where: { id }, select: invoiceSelect })
+    const invoice = await tx.invoice.findUniqueOrThrow({
+      where: { id_organizationId: { id, organizationId } },
+      select: invoiceSelect
+    })
 
     await tx.transaction.create({
       data: {
+        organizationId,
         invoiceId: id,
         type: 'REMINDER_FEE_ADDED',
         amountOre: feeOre,
         currency: invoice.currency,
-        description: `Påminnelseavgift enligt lag (1981:739), faktura ${invoice.invoiceNumber}`
+        description: `Påminnelseavgift enligt lag (1981:739), faktura ${invoice.invoiceNumber}`,
+        // The reminder's moment, like reminderSentAt above.
+        createdAt: sentAt
       }
     })
 
@@ -506,7 +803,21 @@ export async function chargeReminderFee(
   })
 }
 
-/** A repeat reminder: the timestamp moves, no fee is added. */
-export async function markReminderSent(id: string, sentAt: Date): Promise<void> {
-  await prisma.invoice.update({ where: { id }, data: { reminderSentAt: sentAt } })
+/**
+ * A repeat reminder: the timestamp moves, no fee is added. False when no
+ * invoice matched: another organization's, one that is no longer
+ * outstanding — paid or credited since the caller looked — or one reminded
+ * less than REMINDER_GAP_MS ago. The same guards as chargeReminderFee, so a
+ * reminder is never stamped on an invoice nobody owes anything on.
+ */
+export async function markReminderSent(
+  organizationId: string,
+  id: string,
+  sentAt: Date
+): Promise<boolean> {
+  const updated = await prisma.invoice.updateMany({
+    where: { id, organizationId, type: 'INVOICE', status: { in: ['SENT', 'OVERDUE'] }, ...remindableAt(sentAt) },
+    data: { reminderSentAt: sentAt }
+  })
+  return updated.count > 0
 }
