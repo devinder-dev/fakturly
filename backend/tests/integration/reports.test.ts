@@ -36,6 +36,12 @@ const asAdmin = () => authed(app, adminToken)
 
 const AS_OF = new Date('2026-09-04T12:00:00Z')
 
+// The invoices below are sent on the real clock, so their ledger rows carry
+// today's date. A report that expects to find them must ask for the year
+// they landed in: a fixed "2026" made the file fail from 1 January 2027.
+// UTC, because that is how the reports draw a year (report.repository.ts).
+const YEAR = new Date().getUTCFullYear()
+
 beforeAll(async () => {
   app = await buildTestApp()
   organizationId = (await createTestOrganization()).id
@@ -196,7 +202,7 @@ describe('GET /reports/vat', () => {
   })
 
   test('CSV uses semicolons and Swedish decimals', async () => {
-    const res = await asAdmin()('GET', '/reports/vat?from=2026-01-01&to=2027-01-01&format=csv')
+    const res = await asAdmin()('GET', `/reports/vat?from=${YEAR}-01-01&to=${YEAR + 1}-01-01&format=csv`)
     expect(res.statusCode).toBe(200)
     const lines = res.body.replace('﻿', '').split('\r\n')
     expect(lines[0]).toBe('Momssats;Beskattningsunderlag;Utgående moms;Antal rader')
@@ -206,14 +212,14 @@ describe('GET /reports/vat', () => {
 
 describe('GET /reports/sie', () => {
   test('🔑 exports balanced verifications in CP437', async () => {
-    const res = await asAdmin()('GET', '/reports/sie?year=2026')
+    const res = await asAdmin()('GET', `/reports/sie?year=${YEAR}`)
 
     expect(res.statusCode).toBe(200)
     // Named by whose books they are — the organisationsnummer's digits, never
     // the company name, which would reach the header unescaped.
     const { orgNumber } = await prisma.organization.findUniqueOrThrow({ where: { id: organizationId } })
     expect(res.headers['content-disposition']).toBe(
-      `attachment; filename="${orgNumber.replace('-', '')}-2026.se"`
+      `attachment; filename="${orgNumber.replace('-', '')}-${YEAR}.se"`
     )
 
     const bytes = res.rawPayload
@@ -223,7 +229,7 @@ describe('GET /reports/sie', () => {
     expect(text).toContain('#FLAGGA 0')
     expect(text).toContain('#SIETYP 4')
     expect(text).toContain('#FORMAT PC8')
-    expect(text).toContain('#RAR 0 20260101 20261231')
+    expect(text).toContain(`#RAR 0 ${YEAR}0101 ${YEAR}1231`)
     expect(text).toContain('#KONTO 1510 "Kundfordringar"')
     expect(bytes.includes(Buffer.from([0x50, 0x86, 0x6d]))).toBe(true) // "Påm" in CP437
     expect(bytes.includes(Buffer.from([0xc3, 0xa5]))).toBe(false) // no UTF-8 å
@@ -243,14 +249,14 @@ describe('GET /reports/sie', () => {
     // these two lines. Before ADR 56 they came from env.COMPANY_*, the same
     // for everyone.
     const organization = await prisma.organization.findUniqueOrThrow({ where: { id: organizationId } })
-    const text = (await asAdmin()('GET', '/reports/sie?year=2026')).rawPayload.toString('latin1')
+    const text = (await asAdmin()('GET', `/reports/sie?year=${YEAR}`)).rawPayload.toString('latin1')
 
     expect(text).toContain(`#FNAMN "${organization.name}"`)
     expect(text).toContain(`#ORGNR ${organization.orgNumber}`)
   })
 
   test('an invoice becomes 1510 against revenue and VAT per rate', async () => {
-    const res = await asAdmin()('GET', '/reports/sie?year=2026')
+    const res = await asAdmin()('GET', `/reports/sie?year=${YEAR}`)
     const text = res.rawPayload.toString('latin1')
 
     // One of this file's invoices: 1 100,00 net + 256,00 VAT = 1 356,00 gross.
@@ -265,16 +271,16 @@ describe('GET /reports/sie', () => {
   })
 
   test('the export is audited', async () => {
-    await asAdmin()('GET', '/reports/sie?year=2026')
+    await asAdmin()('GET', `/reports/sie?year=${YEAR}`)
     const entry = await prisma.auditLog.findFirst({
-      where: { action: 'REPORT_EXPORTED', resourceId: 'sie:2026' },
+      where: { action: 'REPORT_EXPORTED', resourceId: `sie:${YEAR}` },
       orderBy: { createdAt: 'desc' }
     })
     expect(entry).not.toBeNull()
   })
 
   test('a CLIENT is refused', async () => {
-    const res = await authed(app, clientToken)('GET', '/reports/sie?year=2026')
+    const res = await authed(app, clientToken)('GET', `/reports/sie?year=${YEAR}`)
     expect(res.statusCode).toBe(403)
   })
 })
